@@ -920,6 +920,8 @@ print_usage(const char* program)
 
 	printf("   --tls-protocols <protocols>\n");
 	printf("   Set the TLS protocol selection criteria.\n");
+	printf("   Default: TLSv1.2 and TLSv1.3. TLSv1 and TLSv1.1 are deprecated, and\n");
+	printf("   naming either logs a warning.\n");
 	printf("\n");
 
 	printf("   --tls-cipher-suite <suite>\n");
