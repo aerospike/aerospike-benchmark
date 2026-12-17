@@ -71,7 +71,7 @@ make report
 
 The integration tests start a two node Aerospike cluster in Docker and need `python3`. Each test session picks a random free port range and its own work directory, waits until both nodes have joined and migrations are done, and removes its containers when it exits. A session that was killed is cleaned up by the next one, so the tests can run next to an Aerospike server already listening on port 3000.
 
-The Secret Agent tests against a secured Enterprise server also need a feature key: `export FEATKEY=$(base64 < features.conf)`. Without it they are skipped, or fail when `CI` is set.
+The Secret Agent tests against a secured Enterprise server, and the TLS tests against Enterprise nodes that accept only TLS 1.3 or only TLS 1.2, also need a feature key: `export FEATKEY=$(base64 < features.conf)`. Without it they are skipped, or fail when `CI` is set.
 
 The FIPS tests build asbench from the working tree in a RHEL 9 container and run it with that container's OpenSSL forced into FIPS mode, against a TLS server that requires client certificates. They need the same feature key and are not part of `make test`:
 
