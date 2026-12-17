@@ -83,6 +83,24 @@ START_TEST(cdt_reads_writes_flags)
 }
 END_TEST
 
+// a delete is a write of nil bins, so RUD records writes even with no write
+// share; it crashed asbench with --latency (TOOLS-4720)
+START_TEST(rud_always_writes)
+{
+	workload_t w;
+	ck_assert_int_eq(parse_workload_type(&w, "RUD,10,0"), 0);
+	ck_assert(workload_contains_writes(&w));
+	ck_assert(workload_contains_deletes(&w));
+
+	ck_assert_int_eq(parse_workload_type(&w, "RUD,0,0"), 0);
+	ck_assert(workload_contains_writes(&w));
+	ck_assert(!workload_contains_reads(&w));
+
+	ck_assert_int_eq(parse_workload_type(&w, "RUF,10,0"), 0);
+	ck_assert(!workload_contains_writes(&w));
+}
+END_TEST
+
 START_TEST(existing_workloads_unchanged)
 {
 	workload_t w;
@@ -134,6 +152,7 @@ workload_parse_suite(void)
 	tcase_add_test(tc_cdt, cdt_garbage_after);
 	tcase_add_test(tc_cdt, cdt_reads_writes_flags);
 	tcase_add_test(tc_cdt, existing_workloads_unchanged);
+	tcase_add_test(tc_cdt, rud_always_writes);
 	suite_add_tcase(s, tc_cdt);
 
 	return s;
