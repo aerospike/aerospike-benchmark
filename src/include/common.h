@@ -261,13 +261,25 @@ typedef struct sa_args_s {
  * file, if any, before contacting the agent. Error messages never contain the
  * password.
  *
- * returns true on success, false on failure. On success, *ptr must be freed by
- * the caller at some point
+ * returns true on success, false on failure. On success, *ptr must be freed
+ * with password_free by the caller at some point. Every buffer the password
+ * passed through on the way is wiped before it is freed
  */
 bool read_password(const sa_args_t* sa, const char* option, const char* value,
 		size_t max_len, bool first_line, char** ptr);
 
 bool password_has_source(const char* value);
+
+/*
+ * overwrites size bytes at buf with zeros, in a way the compiler can't leave
+ * out as a dead store
+ */
+void password_wipe(void* buf, size_t size);
+
+/*
+ * wipes the password pw, then frees it. NULL is allowed
+ */
+void password_free(char* pw);
 
 bool password_len_ok(const char* option, const char* pw, size_t max_len);
 

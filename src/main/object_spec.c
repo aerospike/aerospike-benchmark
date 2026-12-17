@@ -65,6 +65,9 @@ struct consumer_state_s {
 
 	// the length of the list, accounting for multipliers
 	uint32_t list_len;
+
+	// how many lists and maps enclose this one, counting itself
+	uint32_t depth;
 };
 
 
@@ -1063,6 +1066,7 @@ _parse_bin_types(as_vector* bin_specs, as_vector* bin_names, uint32_t* n_bins,
 	begin_state.parent = NULL;
 	begin_state.list_builder = bin_specs;
 	begin_state.list_len = 0;
+	begin_state.depth = 0;
 
 	state = &begin_state;
 	str = obj_spec_str;
@@ -1455,6 +1459,13 @@ _parse_bin_types(as_vector* bin_specs, as_vector* bin_names, uint32_t* n_bins,
 						_destroy_consumer_states(state);
 						return -1;
 					}
+					if (state->depth == OBJ_SPEC_MAX_DEPTH) {
+						_print_parse_error("Lists and maps nest more than "
+								STR(OBJ_SPEC_MAX_DEPTH) " levels deep",
+								obj_spec_str, str);
+						_destroy_consumer_states(state);
+						return -1;
+					}
 					// begin list parse
 					as_vector* list_builder = as_vector_create(sizeof(struct bin_spec_s),
 							DEFAULT_LIST_BUILDER_CAPACITY);
@@ -1467,6 +1478,7 @@ _parse_bin_types(as_vector* bin_specs, as_vector* bin_names, uint32_t* n_bins,
 					list_state->parent = state;
 					list_state->list_builder = list_builder;
 					list_state->list_len = 0;
+					list_state->depth = state->depth + 1;
 
 					str++;
 					state = list_state;
@@ -1522,6 +1534,13 @@ _parse_bin_types(as_vector* bin_specs, as_vector* bin_names, uint32_t* n_bins,
 						_destroy_consumer_states(state);
 						return -1;
 					}
+					if (state->depth == OBJ_SPEC_MAX_DEPTH) {
+						_print_parse_error("Lists and maps nest more than "
+								STR(OBJ_SPEC_MAX_DEPTH) " levels deep",
+								obj_spec_str, str);
+						_destroy_consumer_states(state);
+						return -1;
+					}
 					// begin map parse
 					as_vector* list_builder =
 						as_vector_create(sizeof(struct bin_spec_kv_pair_s),
@@ -1536,6 +1555,7 @@ _parse_bin_types(as_vector* bin_specs, as_vector* bin_names, uint32_t* n_bins,
 					map_state->parent = state;
 					map_state->list_builder = list_builder;
 					map_state->list_len = 0;
+					map_state->depth = state->depth + 1;
 
 					str++;
 					state = map_state;

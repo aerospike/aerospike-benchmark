@@ -531,7 +531,7 @@ jobs:
     needs:
       - get-version
       - organize-built-artifacts
-    uses: aerospike/shared-workflows/.github/workflows/reusable_sign-mac-artifacts.yaml@v3.7.0
+    uses: aerospike/shared-workflows/.github/workflows/reusable_sign-mac-artifacts.yaml@bd168dedaa4fc0b17a560541779d815540eded2d # v3.7.0
     permissions:
       contents: read
       id-token: write
@@ -545,7 +545,7 @@ jobs:
       artifact-glob: "*.pkg"
       signing-identity: "Developer ID Application: Aerospike, Inc. (22224RFU67)"
       installer-identity: "Developer ID Installer: Aerospike, Inc. (22224RFU67)"
-      gh-workflows-ref: "v3.7.0"
+      gh-workflows-ref: "bd168dedaa4fc0b17a560541779d815540eded2d" # v3.7.0, the same commit as the workflow
       gh-retention-days: 1
       runs-on: macos-15
     secrets:
@@ -559,11 +559,11 @@ jobs:
     needs:
       - get-version
       - notarize-mac-artifacts
-    uses: aerospike/shared-workflows/.github/workflows/reusable_sign-artifacts.yaml@v3.7.0
+    uses: aerospike/shared-workflows/.github/workflows/reusable_sign-artifacts.yaml@bd168dedaa4fc0b17a560541779d815540eded2d # v3.7.0
     with:
       gh-artifact-name: signed-artifacts-${{ needs.get-version.outputs.VERSION }}
       gh-unsigned-artifacts: unsigned-artifacts-${{ needs.get-version.outputs.VERSION }}
-      gh-workflows-ref: "v3.7.0"
+      gh-workflows-ref: "bd168dedaa4fc0b17a560541779d815540eded2d" # v3.7.0, the same commit as the workflow
     secrets:
       gpg-private-key: ${{ secrets.GPG_SECRET_KEY }}
       gpg-public-key: ${{ secrets.GPG_PUBLIC_KEY }}
@@ -654,9 +654,11 @@ jobs:
       - name: Install bats
         env:
           BATS_VERSION: "1.11.0"
+          BATS_SHA256: "aeff09fdc8b0c88b3087c99de00cf549356d7a2f6a69e3fcec5e0e861d2f9063"
         run: |
           set -euo pipefail
           curl -fsSL --retry 3 "https://github.com/bats-core/bats-core/archive/refs/tags/v${BATS_VERSION}.tar.gz" -o /tmp/bats.tgz
+          echo "${BATS_SHA256}  /tmp/bats.tgz" | sha256sum -c -
           tar -xzf /tmp/bats.tgz -C /tmp
           "/tmp/bats-core-${BATS_VERSION}/install.sh" /usr/local
           bats --version
@@ -980,7 +982,7 @@ jobs:
     needs:
       - get-version
       - organize-signed-artifacts
-    uses: aerospike/shared-workflows/.github/workflows/reusable_deploy-artifacts.yaml@v3.7.0
+    uses: aerospike/shared-workflows/.github/workflows/reusable_deploy-artifacts.yaml@bd168dedaa4fc0b17a560541779d815540eded2d # v3.7.0
     with:
       jf-project: database
       jf-build-name: "aerospike-asbench"
@@ -992,12 +994,12 @@ jobs:
       dry-run: ${{ inputs.release != true }}
       jf-build-id: ${{ needs.get-version.outputs.VERSION }}
       jf-metadata-build-id: ${{ needs.get-version.outputs.VERSION }}-metadata
-      gh-workflows-ref: "v3.7.0"
+      gh-workflows-ref: "bd168dedaa4fc0b17a560541779d815540eded2d" # v3.7.0, the same commit as the workflow
 
   # Pre-publish gate. reusable_docker-build-deploy pushes from inside its build
   # leg and offers no test hook, so once it runs there is no point at which a
   # broken image has not already reached dev-local under a moving tag. This
-  # builds the same image the same way, exercises it, and publishes nothing --
+  # builds the same image the same way, exercises and scans it, and publishes nothing --
   # docker-build needs it, so nothing is pushed until it passes.
   #
   # Unconditional, unlike docker-build's push and docker-test: a dry run has to
@@ -1055,7 +1057,6 @@ jobs:
         env:
           IMAGE: asbench-verify:${{ matrix.arch }}
           BUILD_VERSION: ${{ needs.get-version.outputs.BUILD_VERSION }}
-          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
         run: |
           set -euo pipefail
           # Reuse the linux-install bats smoke test against the image by
@@ -1151,11 +1152,26 @@ jobs:
           docker run --rm --entrypoint bash "${IMAGE}" -c true \
             || { echo "ERROR: --entrypoint bash no longer gives a shell" >&2; exit 1; }
 
-          if [[ -n "${SNYK_TOKEN:-}" ]]; then
-            snyk container test "${IMAGE}" \
-              --platform=linux/${{ matrix.arch }} \
-              --file=docker/Dockerfile || true
-          fi
+      # Blocks the publish: docker-build needs this job. Base-image packages
+      # are scanned as part of the image, not excluded.
+      - name: Scan the image for High and Critical vulnerabilities
+        env:
+          IMAGE: asbench-verify:${{ matrix.arch }}
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ -n "${SNYK_TOKEN:-}" ]] \
+            || { echo "::error::SNYK_TOKEN is not set, so ${IMAGE} cannot be scanned and will not be published" >&2; exit 1; }
+          rc=0
+          snyk container test "${IMAGE}" \
+            --platform=linux/${{ matrix.arch }} \
+            --file=docker/Dockerfile \
+            --severity-threshold=high || rc=$?
+          case "${rc}" in
+            0) ;;
+            1) echo "::error::${IMAGE} has High or Critical vulnerabilities (listed above), so it will not be published" >&2; exit 1 ;;
+            *) echo "::error::snyk container test exited ${rc} without a result, so ${IMAGE} will not be published" >&2; exit 1 ;;
+          esac
 
   # Image build/publish/attest is delegated to shared-workflows: it builds each
   # platform on a native runner, pushes by digest, stitches one manifest list,
@@ -1175,7 +1191,7 @@ jobs:
       packages: write
       id-token: write
       attestations: write
-    uses: aerospike/shared-workflows/.github/workflows/reusable_docker-build-deploy.yaml@v4.1.0
+    uses: aerospike/shared-workflows/.github/workflows/reusable_docker-build-deploy.yaml@0d843cff870d70ac527048ab0d006c7c301fbb2f # v4.1.0
     with:
       # RELEASE, not BUILD_VERSION: on a release BUILD_VERSION is the raw
       # VERSION file value, rcN included, and app-version feeds the immutable
@@ -1292,7 +1308,7 @@ jobs:
       - upload-artifacts-to-jfrog
       - docker-build
       - docker-test
-    uses: aerospike/shared-workflows/.github/workflows/reusable_create-release-bundle.yaml@v3.7.0
+    uses: aerospike/shared-workflows/.github/workflows/reusable_create-release-bundle.yaml@bd168dedaa4fc0b17a560541779d815540eded2d # v3.7.0
     with:
       jf-project: "database"
       # The package build-info is still published under VERSION by
@@ -1304,7 +1320,7 @@ jobs:
       oidc-provider-name: database-gh-aerospike
       oidc-audience: database-gh-aerospike
       version: ${{ needs.get-version.outputs.VERSION }}
-      gh-workflows-ref: v3.7.0
+      gh-workflows-ref: "bd168dedaa4fc0b17a560541779d815540eded2d" # v3.7.0, the same commit as the workflow
       dry-run: false
 
   # Tag-last: created only after every publish step succeeds. A failure

@@ -256,7 +256,11 @@ connect_to_server(args_t* args, aerospike* client)
 	cfg.auth_mode = args->auth_mode;
 
 	aerospike_init(client, &cfg);
-	
+
+	// the client has its own copy of the password now
+	password_wipe(cfg.password, sizeof(cfg.password));
+	password_wipe(args->password, sizeof(args->password));
+
 	as_error err;
 	
 	if (aerospike_connect(client, &err) != AEROSPIKE_OK) {
@@ -271,7 +275,7 @@ LOCAL_HELPER bool
 is_single_bin(aerospike* client, const char* namespace)
 {
 	char filter[256];
-	sprintf(filter, "namespace/%s", namespace);
+	snprintf(filter, sizeof(filter), "namespace/%s", namespace);
 	
 	char* res = 0;
 	as_error err;

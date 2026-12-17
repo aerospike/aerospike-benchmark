@@ -256,6 +256,35 @@ void gen_bin_name(as_bin_name name_buf, const char* bin_name, uint32_t bin_idx)
 	}
 }
 
+void
+password_wipe(void* buf, size_t size)
+{
+	volatile uint8_t* p = buf;
+
+	for (size_t i = 0; i < size; i++) {
+		p[i] = 0;
+	}
+}
+
+void
+password_free(char* pw)
+{
+	if (pw != NULL) {
+		password_wipe(pw, strlen(pw) + 1);
+		cf_free(pw);
+	}
+}
+
+// wipes size bytes at buf, then frees it. NULL is allowed
+static void
+password_wipe_free(void* buf, size_t size)
+{
+	if (buf != NULL) {
+		password_wipe(buf, size);
+		cf_free(buf);
+	}
+}
+
 static bool
 password_env(const char* option, const char* var, char** ptr)
 {
@@ -303,14 +332,14 @@ password_b64(const char* option, const char* encoded, const char* what,
 	if (n != 0 && !cf_b64_validate_and_decode_in_place((uint8_t*) pw, n,
 				&size)) {
 		fprintf(stderr, "%s: invalid base64 in %s%s\n", option, what, name);
-		cf_free(pw);
+		password_wipe_free(pw, len + 1);
 		return false;
 	}
 
 	if (memchr(pw, '\0', size) != NULL) {
 		fprintf(stderr, "%s: %s%s decodes to a value containing a NUL byte\n",
 				option, what, name);
-		cf_free(pw);
+		password_wipe_free(pw, len + 1);
 		return false;
 	}
 
@@ -318,7 +347,9 @@ password_b64(const char* option, const char* encoded, const char* what,
 		size--;
 	}
 
-	pw[size] = '\0';
+	// past the decoded value is the rest of the base64 text, which is as
+	// secret as the value; zeroing it also ends the string
+	password_wipe(pw + size, len + 1 - size);
 
 	if (size == 0) {
 		fprintf(stderr, "%s: password from %s%s is empty\n", option, what, name);
@@ -341,6 +372,9 @@ password_file(const char* option, const char* path, size_t max_len,
 				strerror(errno));
 		return false;
 	}
+
+	// unbuffered, so no stdio buffer is left holding a copy of the password
+	setvbuf(fh, NULL, _IONBF, 0);
 
 	// room for a trailing \r\n and one byte more, so an over-long value is
 	// caught without reading the rest of the file
@@ -368,7 +402,7 @@ password_file(const char* option, const char* path, size_t max_len,
 
 	if (ferror(fh)) {
 		fclose(fh);
-		cf_free(pw);
+		password_wipe_free(pw, cap + 1);
 		fprintf(stderr, "%s: cannot read file %s: %s\n", option, path,
 				strerror(err));
 		return false;
@@ -378,7 +412,7 @@ password_file(const char* option, const char* path, size_t max_len,
 
 	if (c == '\0') {
 		fprintf(stderr, "%s: file %s contains a NUL byte\n", option, path);
-		cf_free(pw);
+		password_wipe_free(pw, cap + 1);
 		return false;
 	}
 
@@ -390,7 +424,8 @@ password_file(const char* option, const char* path, size_t max_len,
 		}
 	}
 
-	pw[len] = '\0';
+	// zeroing past the value also ends the string
+	password_wipe(pw + len, cap + 1 - len);
 
 	if (len == 0) {
 		fprintf(stderr, "%s: password from %sfile %s is empty\n", option,
@@ -737,13 +772,28 @@ password_secret(const sa_args_t* sa, const char* option, const char* path,
 		fprintf(stderr, "%s: secret agent returned %s for %s\n", option,
 				len == 0 ? "an empty value" : "a value containing a NUL byte",
 				path);
+		password_wipe(buf, len);
 		free(buf);
 		return false;
 	}
 
-	// the library leaves one spare byte past the value
-	buf[len] = '\0';
-	*ptr = (char*) buf;
+	// a copy of its own, since the library's API promises no room for a NUL
+	char* pw = cf_malloc(len + 1);
+
+	if (pw != NULL) {
+		memcpy(pw, buf, len);
+		pw[len] = '\0';
+	}
+
+	password_wipe(buf, len);
+	free(buf);
+
+	if (pw == NULL) {
+		fprintf(stderr, "%s: out of memory reading %s\n", option, path);
+		return false;
+	}
+
+	*ptr = pw;
 	return true;
 }
 
@@ -786,7 +836,7 @@ read_password(const sa_args_t* sa, const char* option, const char* value,
 		bool ok = password_b64(option, encoded, "environment variable ", name,
 				&pw);
 
-		cf_free(encoded);
+		password_free(encoded);
 
 		if (!ok) {
 			return false;
@@ -838,7 +888,7 @@ read_password(const sa_args_t* sa, const char* option, const char* value,
 	if (strlen(pw) > max_len) {
 		fprintf(stderr, "%s: %s%s is longer than %zu bytes\n", option, from, name,
 				max_len);
-		cf_free(pw);
+		password_free(pw);
 		return false;
 	}
 

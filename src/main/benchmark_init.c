@@ -1214,6 +1214,17 @@ validate_args(args_t* args)
 		return 1;
 	}
 
+	if (strlen(args->namespace) >= AS_NAMESPACE_MAX_SIZE) {
+		printf("Invalid namespace: longer than %d bytes\n",
+				AS_NAMESPACE_MAX_SIZE - 1);
+		return 1;
+	}
+
+	if (strlen(args->set) >= AS_SET_MAX_SIZE) {
+		printf("Invalid set name: longer than %d bytes\n", AS_SET_MAX_SIZE - 1);
+		return 1;
+	}
+
 	if (args->start_key == ULLONG_MAX) {
 		printf("Invalid start key: %" PRIu64 "\n", args->start_key);
 		return 1;
@@ -1406,17 +1417,16 @@ prompt_password(args_t* args)
 		pw = read_piped_password("--password", line, AS_PASSWORD_SIZE - 1);
 	}
 
-	if (pw == NULL) {
-		return false;
+	bool ok = pw != NULL &&
+		(args->user == NULL || args->auth_mode == AS_AUTH_PKI ||
+		 password_len_ok("--password", pw, AS_PASSWORD_SIZE - 1));
+
+	if (ok) {
+		as_strncpy(args->password, pw, AS_PASSWORD_SIZE);
 	}
 
-	if (args->user != NULL && args->auth_mode != AS_AUTH_PKI &&
-			!password_len_ok("--password", pw, AS_PASSWORD_SIZE - 1)) {
-		return false;
-	}
-
-	as_strncpy(args->password, pw, AS_PASSWORD_SIZE);
-	return true;
+	password_wipe(line, sizeof(line));
+	return ok;
 }
 
 static bool
@@ -2186,7 +2196,7 @@ set_args(int argc, char * const* argv, args_t* args)
 				break;
 
 			case TLS_OPT_KEY_FILE_PASSWORD:
-				cf_free(args->tls.keyfile_pw);
+				password_free(args->tls.keyfile_pw);
 				if (optarg == NULL) {
 					if (optind < argc &&
 							argv[optind] != NULL &&
@@ -2297,7 +2307,7 @@ set_args(int argc, char * const* argv, args_t* args)
 			}
 
 			as_strncpy(args->password, pw, AS_PASSWORD_SIZE);
-			cf_free(pw);
+			password_free(pw);
 		}
 		else if (args->gen_bench_iters == 0 &&
 				password_has_source(password_arg)) {
@@ -2330,6 +2340,7 @@ set_args(int argc, char * const* argv, args_t* args)
 		}
 
 		if (value == NULL) {
+			password_wipe(line, sizeof(line));
 			return 1;
 		}
 
@@ -2342,6 +2353,7 @@ set_args(int argc, char * const* argv, args_t* args)
 				strncmp(value, "secrets:", 8) == 0) {
 			if (!password_len_ok("--tls-keyfile-password", value,
 						TLS_KEYFILE_PASSWORD_MAX_LEN)) {
+				password_wipe(line, sizeof(line));
 				return 1;
 			}
 
@@ -2349,10 +2361,12 @@ set_args(int argc, char * const* argv, args_t* args)
 		}
 		else if (!read_password(&args->sa, "--tls-keyfile-password", value,
 					TLS_KEYFILE_PASSWORD_MAX_LEN, true, &pw)) {
+			password_wipe(line, sizeof(line));
 			return 1;
 		}
 
-		cf_free(args->tls.keyfile_pw);
+		password_wipe(line, sizeof(line));
+		password_free(args->tls.keyfile_pw);
 		args->tls.keyfile_pw = pw;
 	}
 

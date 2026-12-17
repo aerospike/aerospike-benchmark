@@ -145,6 +145,8 @@ The object spec (`-o`, or `object-spec:` in a workload stages file) describes th
 
 Any top-level bin can be named with `<name>=`, for example `first=@first_name`. Names are 1 to 15 characters of letters, digits, `_` or `-`, start with a letter or `_`, and must be unique. Unnamed bins keep the `<bin>`, `<bin>_2`, ... names derived from `-b` (default `testbin`). A repeated named bin such as `tags=3*@word` produces `tags`, `tags_2` and `tags_3`. `--read-bins` and `--write-bins` still select bins by position (1-based), whatever their names.
 
+Lists and maps nest at most 64 levels deep, the most the server accepts from 8.2.0.0.
+
 ## Synthetic data generators
 
 Generators produce realistic values from dictionaries compiled into the binary (US English names, cities, streets, companies, products, words, and more). They can be used anywhere a scalar is allowed: as top-level bins, list elements, map values, and map keys when they produce strings or integers.

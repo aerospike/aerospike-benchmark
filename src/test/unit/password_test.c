@@ -712,6 +712,19 @@ START_TEST(trim)
 }
 END_TEST
 
+START_TEST(wipe)
+{
+	char buf[] = SECRET;
+	char zeros[sizeof(buf)] = { 0 };
+
+	password_wipe(buf, sizeof(buf));
+	ck_assert_mem_eq(buf, zeros, sizeof(buf));
+
+	password_free(NULL);
+	password_free(strdup(SECRET));
+}
+END_TEST
+
 START_TEST(file_only_line_ending)
 {
 	write_tmp_file("\r\n", 2);
@@ -879,6 +892,55 @@ free_parsed(args_t* args)
 	cf_free(args->tls.keyfile_pw);
 	_free_args(args);
 }
+
+static void
+assert_name_parse(const char* flag, char c, size_t len, bool ok)
+{
+	args_t args;
+	char* name = repeat(c, len);
+	char* argv[] = { "asbench", (char*) flag, name };
+
+	if (ok) {
+		ck_assert_int_eq(parse(&args, 3, argv), 0);
+	}
+	else {
+		ck_assert_int_ne(parse_capture(&args, 3, argv), 0);
+	}
+
+	free_parsed(&args);
+	free(name);
+}
+
+START_TEST(cli_namespace_max_len)
+{
+	assert_name_parse("-n", 'n', AS_NAMESPACE_MAX_SIZE - 1, true);
+}
+END_TEST
+
+START_TEST(cli_namespace_too_long_fails)
+{
+	assert_name_parse("-n", 'n', AS_NAMESPACE_MAX_SIZE, false);
+}
+END_TEST
+
+// once overflowed a 256-byte buffer when asking the server about the namespace
+START_TEST(cli_namespace_far_too_long_fails)
+{
+	assert_name_parse("-n", 'n', 400, false);
+}
+END_TEST
+
+START_TEST(cli_set_max_len)
+{
+	assert_name_parse("-s", 's', AS_SET_MAX_SIZE - 1, true);
+}
+END_TEST
+
+START_TEST(cli_set_too_long_fails)
+{
+	assert_name_parse("-s", 's', AS_SET_MAX_SIZE, false);
+}
+END_TEST
 
 START_TEST(cli_password_env_space_separated)
 {
@@ -1703,10 +1765,16 @@ password_suite(void)
 	tcase_add_test(tc_resolve, max_len_keyfile_env);
 	tcase_add_test(tc_resolve, has_source);
 	tcase_add_test(tc_resolve, trim);
+	tcase_add_test(tc_resolve, wipe);
 	suite_add_tcase(s, tc_resolve);
 
 	tc_cli = tcase_create("Command line");
 	tcase_add_checked_fixture(tc_cli, setup, teardown);
+	tcase_add_test(tc_cli, cli_namespace_max_len);
+	tcase_add_test(tc_cli, cli_namespace_too_long_fails);
+	tcase_add_test(tc_cli, cli_namespace_far_too_long_fails);
+	tcase_add_test(tc_cli, cli_set_max_len);
+	tcase_add_test(tc_cli, cli_set_too_long_fails);
 	tcase_add_test(tc_cli, cli_password_env_space_separated);
 	tcase_add_test(tc_cli, cli_password_b64_attached);
 	tcase_add_test(tc_cli, cli_password_long_form);
