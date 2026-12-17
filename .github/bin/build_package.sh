@@ -23,6 +23,58 @@ function assert_dynamic_deps() {
 	return $fail
 }
 
+# Fails unless asbench is position independent, resolves and write-protects its
+# relocations at startup, has a stack that can't be executed, and has stack
+# protection and fortified libc calls, and unless each library it links from
+# source has stack protection too. Ubuntu's compiler adds most of these by
+# default; EL's, Amazon Linux's and Debian's don't, so the Makefile and
+# install_deps.sh set them.
+function assert_hardening() {
+	local bin="target/asbench"
+	local header segments dynamic symbols lib fail=0
+
+	header=$(readelf -hW "$bin")
+	segments=$(readelf -lW "$bin")
+	dynamic=$(readelf -dW "$bin")
+	symbols=$(readelf --dyn-syms -W "$bin")
+
+	# here-strings, not pipes: under pipefail, grep -q exiting on the first
+	# match can kill the writer with SIGPIPE and fail the check
+	if ! grep -qE 'Type: +DYN' <<<"$header"; then
+		echo "asbench isn't a position-independent executable" >&2
+		fail=1
+	fi
+	if ! grep -q GNU_RELRO <<<"$segments" || ! grep -qE 'BIND_NOW|Flags:.* NOW' <<<"$dynamic"; then
+		echo "asbench isn't linked with full RELRO" >&2
+		fail=1
+	fi
+	if ! grep -qE 'GNU_STACK +.* RW +' <<<"$segments"; then
+		echo "asbench's stack is executable" >&2
+		fail=1
+	fi
+	if ! grep -q __stack_chk_fail <<<"$symbols"; then
+		echo "asbench has no stack protection" >&2
+		fail=1
+	fi
+	if ! grep -qE '__[a-z0-9_]+_chk\b' <<<"$symbols"; then
+		echo "asbench has no fortified libc calls (_FORTIFY_SOURCE)" >&2
+		fail=1
+	fi
+
+	for lib in modules/c-client/target/*/lib/libaerospike.a \
+		modules/secret-agent-client/target/*/lib/libsecret-agent-client-c.a \
+		modules/jansson/build/lib/libjansson.a target/lib/libyaml.a \
+		target/lib/libcyaml.a "${LIBUV_STATIC_PATH}/libuv.a"; do
+		if ! grep -q __stack_chk_fail <<<"$(nm -u "$lib")"; then
+			echo "$lib has no stack protection" >&2
+			fail=1
+		fi
+	done
+	return $fail
+}
+
+LIBUV_STATIC_PATH=/usr/local/lib
+
 function build_packages() {
 	if [ "${ENV_DISTRO:-}" = "" ]; then
 		echo "ENV_DISTRO is not set" >&2
@@ -38,9 +90,10 @@ function build_packages() {
 	make clean
 	# Pass VERSION explicitly so the embedded TOOL_VERSION matches the package
 	# version, even when the git tag hasn't been pushed yet (tag-last pipeline).
-	make EVENT_LIB=libuv LIBUV_STATIC_PATH=/usr/local/lib VERSION="${VERSION}"
+	make EVENT_LIB=libuv LIBUV_STATIC_PATH="${LIBUV_STATIC_PATH}" VERSION="${VERSION}"
 
 	assert_dynamic_deps
+	assert_hardening
 
 	# package
 	cd "$GIT_DIR"/pkg || exit 1

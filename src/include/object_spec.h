@@ -75,6 +75,14 @@
 #define BIN_SPEC_MAX_STR_LEN 9
 
 /*
+ * the deepest an object spec may nest lists and maps. The server refuses a
+ * CDT nested deeper from 8.2.0.0 (CDT_UNTRUSTED_MAX_LEVELS), and generating,
+ * printing and freeing a value recurses once per level, so a deeper spec could
+ * exhaust the stack
+ */
+#define OBJ_SPEC_MAX_DEPTH 64
+
+/*
  * when generating random map values, the maximum number of times we'll try
  * regenerating a new key for keys that already exist in the map before giving
  * up and just inserting whatever key is made
