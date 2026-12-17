@@ -23,6 +23,34 @@ function assert_dynamic_deps() {
 	return $fail
 }
 
+function assert_system_openssl() {
+	local lib fail=0
+	local needed
+	needed=$(readelf -d target/asbench | awk '/\(NEEDED\)/ { gsub(/[][]/, "", $NF); print $NF }')
+	for lib in libssl libcrypto; do
+		if ! grep -q "^$lib\.so" <<< "$needed"; then
+			echo "asbench does not link $lib dynamically; it must load the host's OpenSSL" >&2
+			fail=1
+		fi
+	done
+
+	# awk rather than grep: grep exits 1 when nothing matches, and under pipefail
+	# that stopped the el8 build, where asbench links OpenSSL 1.1
+	local above_floor
+	above_floor=$(objdump -T target/asbench |
+		awk 'match($0, /OPENSSL_3\.[0-9]+/) { v = substr($0, RSTART, RLENGTH); split(v, p, "."); if (p[2] > 0) print v }' |
+		sort -u | tr '\n' ' ')
+	if [ -n "$above_floor" ]; then
+		echo "asbench needs OpenSSL symbols above 3.0 ($above_floor), but its packages accept any OpenSSL 3. Build against OpenSSL 3.0, or declare the minimum in pkg/Makefile and raise the floor here" >&2
+		fail=1
+	fi
+
+	if [ "$fail" -eq 0 ]; then
+		echo "assert_system_openssl: asbench loads the host's OpenSSL"
+	fi
+	return $fail
+}
+
 # Fails unless asbench is position independent, resolves and write-protects its
 # relocations at startup, has a stack that can't be executed, and has stack
 # protection and fortified libc calls, and unless each library it links from
@@ -93,6 +121,7 @@ function build_packages() {
 	make EVENT_LIB=libuv LIBUV_STATIC_PATH="${LIBUV_STATIC_PATH}" VERSION="${VERSION}"
 
 	assert_dynamic_deps
+	assert_system_openssl
 	assert_hardening
 
 	# package
