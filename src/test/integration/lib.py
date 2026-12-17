@@ -16,6 +16,7 @@ import string
 import subprocess
 import sys
 import threading
+import types
 import aerospike
 import docker
 import atexit
@@ -933,6 +934,22 @@ def run_benchmark_output(args, ip=None, port=PORT, do_reset=True):
 			stderr=subprocess.STDOUT, text=True)
 	print(proc.stdout)
 	return proc.returncode, proc.stdout
+
+READ_STATS = re.compile(r"\bread\(tps=\d+ \(hit=(\d+) miss=(\d+)\) "
+		r"timeouts=(\d+) errors=(\d+)\)")
+
+
+def read_totals(out):
+	"""
+	The read hits, misses, timeouts and errors that asbench's periodic stats
+	lines in out add up to.
+	"""
+	totals = [0, 0, 0, 0]
+	for match in READ_STATS.finditer(out):
+		totals = [t + int(n) for t, n in zip(totals, match.groups())]
+	return types.SimpleNamespace(hits=totals[0], misses=totals[1],
+			timeouts=totals[2], errors=totals[3])
+
 
 def create_index(kind, bin_name, index_name, index_type=None):
 	if index_type is None:

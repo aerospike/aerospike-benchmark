@@ -162,3 +162,19 @@ def test_cdt_rejects_batch():
 
 def test_cdt_rejects_bad_workload():
 	run_cdt("C,101", "[3*I1]", do_reset=True, expect_success=False)
+
+
+# TOOLS-4609: a CDT read of a record that isn't there is a miss, sync or async,
+# and -d doesn't print it as an error.
+@pytest.mark.parametrize("mode", [[], ["--async"]], ids=["sync", "async"])
+def test_cdt_reads_of_missing_records_are_misses(mode):
+	rc, out = lib.run_benchmark_output(["--duration", DURATION, "--workload",
+			"C,100,0,5", "--start-key", "0", "--keys", str(N_KEYS), "-o",
+			"[5*I1]", "-d"] + mode)
+
+	assert(rc == 0), out
+	reads = lib.read_totals(out)
+	assert(reads.misses > 0), out
+	assert(reads.errors == 0), out
+	assert(reads.hits == 0), out
+	assert("CDT read error" not in out and "Read error" not in out), out

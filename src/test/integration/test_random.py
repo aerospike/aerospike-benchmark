@@ -1,4 +1,6 @@
 
+import pytest
+
 import lib
 import aerospike
 
@@ -248,3 +250,18 @@ def test_random_read_update_delete_batch_async():
 			continue
 	assert(cnt < 100)
 	assert(cnt == n_recs)
+
+# TOOLS-4609: a read of a record that isn't there is a miss, sync or async,
+# and -d doesn't print it as a read error. Nothing was written, so every read
+# misses.
+@pytest.mark.parametrize("mode", [[], ["--async"]], ids=["sync", "async"])
+def test_reads_of_missing_records_are_misses(mode):
+	rc, out = lib.run_benchmark_output(["--duration", "2", "--workload", "RU,100",
+			"--start-key", "0", "--keys", "100", "-d"] + mode)
+
+	assert(rc == 0), out
+	reads = lib.read_totals(out)
+	assert(reads.misses > 0), out
+	assert(reads.errors == 0), out
+	assert(reads.hits == 0), out
+	assert("Read error" not in out), out

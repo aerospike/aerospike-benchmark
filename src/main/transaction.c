@@ -1380,6 +1380,13 @@ _async_listener(as_error* err, void* udata, as_event_loop* event_loop)
 		// avoid conditional logic)
 		adata->ev_loop = event_loop;
 	}
+	else if (adata->op == read_op &&
+			err->code == AEROSPIKE_ERR_RECORD_NOT_FOUND) {
+		// as on the sync paths, reading a record that isn't there is a miss,
+		// not an error, and the event loop served it as it serves a hit
+		cdata->read_miss_count++;
+		adata->ev_loop = event_loop;
+	}
 	else {
 		if (err->code == AEROSPIKE_ERR_TIMEOUT) {
 			if (adata->op == read_op) {
