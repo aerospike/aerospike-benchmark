@@ -426,6 +426,13 @@ init_tdata(const args_t* args, cdata_t* cdata, thr_coord_t* coord,
 	p->remove.commit_level = args->write_commit_level;
 	p->remove.durable_delete = args->durable_deletes;
 
+	// each record of a batch write, and of a batch delete, which is a batch
+	// write of nil bins, takes these from batch_write; its TTL travels in its
+	// operations
+	p->batch_write.key = args->key;
+	p->batch_write.commit_level = args->write_commit_level;
+	p->batch_write.durable_delete = args->durable_deletes;
+
 	p->batch.base.socket_timeout = args->read_socket_timeout;
 	p->batch.base.total_timeout = args->read_total_timeout;
 	p->batch.base.max_retries = args->max_retries;
