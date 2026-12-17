@@ -19,7 +19,8 @@ SECRET = "s3cr3t-pw"
 PARSED_LOOKING_SECRET = "env:ASBENCH_IT_NEVER_SET"
 PROMPTED = "secrets:asbench:pw"
 PIPED = "secrets:asbench:kp"
-CONNECT_FAILED = "ERROR Failed to connect\n"
+# the C client adds the reason after this from 8.0.0
+CONNECT_FAILED = "ERROR Failed to connect"
 
 AGENT_IMAGE = "aerospike/aerospike-secret-agent"
 AGENT_TAG = "1.1.0"

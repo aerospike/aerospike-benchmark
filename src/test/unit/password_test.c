@@ -1199,14 +1199,54 @@ START_TEST(cli_piped_password_padded_is_literal)
 }
 END_TEST
 
-START_TEST(cli_piped_password_eof_is_empty)
+// the client would connect without logging in rather than send an empty
+// password
+START_TEST(cli_piped_password_eof_is_empty_fails)
 {
 	args_t args;
 	char* argv[] = { "asbench", "-U", "admin", "-P" };
-	ck_assert_int_eq(parse_piped(&args, 4, argv, ""), 0);
+	ck_assert_int_ne(parse_piped(&args, 4, argv, ""), 0);
 	ck_assert_str_eq(args.password, "");
+	ck_assert_str_eq(err_buf, "--password: password is empty\n");
+	free_parsed(&args);
+}
+END_TEST
+
+START_TEST(cli_empty_password_allowed_with_gen_bench)
+{
+	args_t args;
+	char* argv[] = { "asbench", "--gen-bench", "1", "-U", "admin", "-P" };
+	ck_assert_int_eq(parse_piped(&args, 6, argv, ""), 0);
 	ck_assert_str_eq(err_buf, "");
 	free_parsed(&args);
+}
+END_TEST
+
+START_TEST(cli_user_max_len)
+{
+	args_t args;
+	char* user = repeat('u', AS_USER_SIZE - 1);
+	char* argv[] = { "asbench", "-U", user, "-P", SECRET };
+	ck_assert_int_eq(parse_capture(&args, 5, argv), 0);
+	ck_assert_str_eq(err_buf, "");
+	free_parsed(&args);
+	free(user);
+}
+END_TEST
+
+START_TEST(cli_user_too_long_fails)
+{
+	args_t args;
+	char* user = repeat('u', AS_USER_SIZE);
+	char* argv[] = { "asbench", "-U", user, "-P", SECRET };
+	char expected[64];
+
+	snprintf(expected, sizeof(expected),
+			"--user: user name is longer than %d bytes\n", AS_USER_SIZE - 1);
+	ck_assert_int_ne(parse_capture(&args, 5, argv), 0);
+	ck_assert_str_eq(err_buf, expected);
+	free_parsed(&args);
+	free(user);
 }
 END_TEST
 
@@ -1632,8 +1672,9 @@ START_TEST(cli_piped_empty_password_read_once)
 {
 	args_t args;
 	char* argv[] = { "asbench", "-U", "admin", "-P" };
-	ck_assert_int_eq(parse_piped(&args, 4, argv, "\nsecond\n"), 0);
+	ck_assert_int_ne(parse_piped(&args, 4, argv, "\nsecond\n"), 0);
 	ck_assert_str_eq(args.password, "");
+	ck_assert_str_eq(err_buf, "--password: password is empty\n");
 	ck_assert_str_eq(rest_buf, "second\n");
 	free_parsed(&args);
 }
@@ -1796,7 +1837,10 @@ password_suite(void)
 	tcase_add_test(tc_cli, cli_password_literal_not_trimmed);
 	tcase_add_test(tc_cli, cli_piped_password_trimmed);
 	tcase_add_test(tc_cli, cli_piped_password_padded_is_literal);
-	tcase_add_test(tc_cli, cli_piped_password_eof_is_empty);
+	tcase_add_test(tc_cli, cli_piped_password_eof_is_empty_fails);
+	tcase_add_test(tc_cli, cli_empty_password_allowed_with_gen_bench);
+	tcase_add_test(tc_cli, cli_user_max_len);
+	tcase_add_test(tc_cli, cli_user_too_long_fails);
 	tcase_add_test(tc_cli, cli_piped_password_cut_off_padded_fails);
 	tcase_add_test(tc_cli, cli_password_no_user_warns);
 	tcase_add_test(tc_cli, cli_password_no_user_literal_no_warning);

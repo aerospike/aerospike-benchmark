@@ -2322,6 +2322,22 @@ set_args(int argc, char * const* argv, args_t* args)
 		return 1;
 	}
 
+	// From C client 7.6.0, a user name that doesn't fit or an empty password
+	// leaves the client without a user, and it connects without logging in.
+	if (args->user != NULL && args->user[0] != '\0' &&
+			args->auth_mode != AS_AUTH_PKI && args->gen_bench_iters == 0) {
+		if (strlen(args->user) >= AS_USER_SIZE) {
+			fprintf(stderr, "--user: user name is longer than %d bytes\n",
+					AS_USER_SIZE - 1);
+			return 1;
+		}
+
+		if (args->password[0] == '\0') {
+			fprintf(stderr, "--password: password is empty\n");
+			return 1;
+		}
+	}
+
 	if (args->tls.keyfile && args->tls.keyfile_pw) {
 		char line[TLS_KEYFILE_PASSWORD_MAX_LEN + 4];
 		char* value = args->tls.keyfile_pw;
