@@ -718,9 +718,13 @@ def test_long_typed_password_fails(length):
 
 
 def test_piped_empty_password_is_read_once():
-	login = lib.capture_login(["-U", "admin", "-P"], stdin="\n%s\n" % SECRET)
-	assert(login != lib.literal_login(SECRET))
-	assert(login == lib.capture_login(["-U", "admin", "-P"], stdin="\n"))
+	# The empty first line is the password, which is refused, since the client
+	# would connect without logging in. The next line stays unread.
+	rc, out, rest = run_with_pipe(["-U", "admin", "-P"], "\n%s\n" % SECRET,
+			gen_bench=False)
+	assert(rc != 0), out
+	assert("--password: password is empty\n" in out), out
+	assert(rest == ("%s\n" % SECRET).encode()), rest
 
 
 def test_login_uses_padded_piped_password_at_bound_without_newline():
