@@ -403,7 +403,10 @@ jobs:
 
       - name: Install build dependencies (Homebrew)
         run: |
-          brew install libev openssl@3 automake
+          # No automake: nothing in the build uses it, and on the Intel runners
+          # Homebrew has no bottle for it, so it builds it from source and fails
+          # whenever ftp.gnu.org times out.
+          brew install libev openssl@3
 
       - name: Cache asbench binary
         uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
