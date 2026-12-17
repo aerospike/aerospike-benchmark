@@ -313,8 +313,13 @@ target/lib/libyaml.a: $(DIR_LIBYAML_BUILD)/libyaml.a | target/lib
 target/lib/libcyaml.a: $(DIR_LIBCYAML_BUILD)/libcyaml.a | target/lib
 	cp $< $@
 
+# On macOS the C client looks for OpenSSL's headers only under Homebrew's
+# unversioned openssl, which a host with just openssl@3 doesn't have, so it gets
+# the headers of the OpenSSL asbench links.
+C_CLIENT_CFLAGS = $(HARDEN_CFLAGS) $(if $(OPENSSL_INCLUDE),-I$(OPENSSL_INCLUDE))
+
 $(C_CLIENT_LIB):
-	$(MAKE) -C $(DIR_C_CLIENT) EXT_CFLAGS="$(HARDEN_CFLAGS)"
+	$(MAKE) -C $(DIR_C_CLIENT) EXT_CFLAGS="$(C_CLIENT_CFLAGS)"
 
 $(DIR_JANSSON_BUILD):
 	mkdir $@
