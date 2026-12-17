@@ -34,8 +34,12 @@ function assert_system_openssl() {
 		fi
 	done
 
+	# awk rather than grep: grep exits 1 when nothing matches, and under pipefail
+	# that stopped the el8 build, where asbench links OpenSSL 1.1
 	local above_floor
-	above_floor=$(objdump -T target/asbench | grep -oE 'OPENSSL_3\.[0-9]+' | sort -u | awk -F. '$2 > 0' | tr '\n' ' ')
+	above_floor=$(objdump -T target/asbench |
+		awk 'match($0, /OPENSSL_3\.[0-9]+/) { v = substr($0, RSTART, RLENGTH); split(v, p, "."); if (p[2] > 0) print v }' |
+		sort -u | tr '\n' ' ')
 	if [ -n "$above_floor" ]; then
 		echo "asbench needs OpenSSL symbols above 3.0 ($above_floor), but its packages accept any OpenSSL 3. Build against OpenSSL 3.0, or declare the minimum in pkg/Makefile and raise the floor here" >&2
 		fail=1
@@ -46,7 +50,6 @@ function assert_system_openssl() {
 	fi
 	return $fail
 }
-
 
 # Fails unless asbench is position independent, resolves and write-protects its
 # relocations at startup, has a stack that can't be executed, and has stack
