@@ -919,13 +919,20 @@ print_usage(const char* program)
 	printf("\n");
 
 	printf("   --tls-protocols <protocols>\n");
-	printf("   Set the TLS protocol selection criteria.\n");
+	printf("   Set the TLS protocol selection criteria: a TLS version, such as\n");
+	printf("   TLSv1.3, or all, then any more versions separated by commas or\n");
+	printf("   spaces, each with + to add it or - to remove it, such as\n");
+	printf("   TLSv1.2,+TLSv1.3.\n");
 	printf("   Default: TLSv1.2 and TLSv1.3. TLSv1 and TLSv1.1 are deprecated, and\n");
 	printf("   naming either logs a warning.\n");
 	printf("\n");
 
 	printf("   --tls-cipher-suite <suite>\n");
-	printf("   Set the TLS cipher selection criteria.\n");
+	printf("   Set the TLS cipher selection criteria: cipher names separated by\n");
+	printf("   colons. TLS 1.2 names and TLS 1.3 suite names, such as\n");
+	printf("   TLS_AES_256_GCM_SHA384, can be mixed. While --tls-protocols allows\n");
+	printf("   TLS 1.2, the list must name a TLS 1.2 cipher. With no TLS 1.3 name,\n");
+	printf("   TLS 1.3 uses its default suites.\n");
 	printf("\n");
 
 	printf("   --tls-crl-check\n");
