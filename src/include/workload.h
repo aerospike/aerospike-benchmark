@@ -243,12 +243,16 @@ static inline bool workload_contains_reads(const workload_t* workload)
 		(workload->type == WORKLOAD_TYPE_CDT && workload->read_pct != 0);
 }
 
+/*
+ * whether the workload records write latency and counts. RUD always does,
+ * even with no write share: its reads and writes add up to less than 100%, so
+ * it always deletes, and a delete is a write whose bins are all nil.
+ */
 static inline bool workload_contains_writes(const workload_t* workload)
 {
 	return (workload->type != WORKLOAD_TYPE_RU || workload->read_pct != 100) &&
 		(workload->type != WORKLOAD_TYPE_RR || workload->read_pct != 100) &&
 		(workload->type != WORKLOAD_TYPE_RUF || workload->write_pct != 0) &&
-		(workload->type != WORKLOAD_TYPE_RUD || workload->write_pct != 0) &&
 		(workload->type != WORKLOAD_TYPE_CDT || workload->read_pct != 100);
 }
 

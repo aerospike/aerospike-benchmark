@@ -1,4 +1,9 @@
 
+import os
+import tempfile
+
+import pytest
+
 import lib
 
 def test_linear_delete():
@@ -73,3 +78,25 @@ def test_linear_delete_subset_async_batch():
 	lib.check_recs_exist_in_range(800, 1000)
 	assert(len(lib.scan_records()) == 500)
 
+
+
+# TOOLS-4720: a RUD workload with no write share still deletes, and a delete
+# records write latency. The write histograms didn't exist, so asbench crashed
+# with --latency or --output-file (exit 139).
+@pytest.mark.parametrize("latency", ["--latency", "--output-file"])
+@pytest.mark.parametrize("mode", [[], ["--async"]], ids=["sync", "async"])
+def test_random_deletes_without_writes(latency, mode):
+	lib.run_benchmark(["--workload", "I", "--start-key", "0", "--keys", "1000"])
+	lib.check_for_range(0, 1000)
+
+	with tempfile.TemporaryDirectory() as tmp:
+		args = [latency] if latency == "--latency" else \
+				[latency, os.path.join(tmp, "latency.txt")]
+		rc, out = lib.run_benchmark_output(["--workload", "RUD,10,0",
+				"--start-key", "0", "--keys", "1000", "--duration", "2"] + args +
+				mode, do_reset=False)
+
+	assert(rc == 0), out
+	# the deletes are counted as writes
+	assert("write(tps=" in out), out
+	assert(len(lib.scan_records()) < 1000), out
