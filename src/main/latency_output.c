@@ -445,9 +445,8 @@ periodic_output_worker(void* udata)
 			read_timeout_current + read_error_current + udf_current +
 			udf_timeout_current + udf_error_current != 0;
 		if (any_records) {
-			// hold stdout for the whole line, which is printed in pieces:
-			// otherwise a log line from another thread, such as a -d error,
-			// can land in the middle of it
+			// the line is printed in pieces, so hold stdout until it ends to keep
+			// another thread's log line, such as a -d error, out of its middle
 			flockfile(stdout);
 			blog_info("");
 			if (has_writes) {

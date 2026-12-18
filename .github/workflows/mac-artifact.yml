@@ -60,9 +60,10 @@ jobs:
       id: system-info
     - name: Install dependencies from brew
       run: |
-        # libuv and libevent already installed. No automake: nothing in the
-        # build uses it, and on the Intel runners Homebrew has no bottle for it,
-        # so it builds it from source and fails whenever ftp.gnu.org times out.
+        # libuv and libevent are already installed.
+        # No automake. Nothing in the build uses it. On the Intel runners
+        # Homebrew has no bottle for it, so it builds it from source and fails
+        # whenever ftp.gnu.org times out.
         brew install libev openssl@3
       # this will checkout the whole tools repo when run from aerospike-tools, but we will
       # just cd into the correct directory calculated from working-dir

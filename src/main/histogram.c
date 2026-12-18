@@ -195,6 +195,10 @@ void
 histogram_print(const histogram_t* h, uint64_t period_duration_us, FILE* out_file)
 {
 	uint64_t total_cnt = histogram_calc_total(h);
+
+	// the line is printed in pieces, so hold the stream until it ends to keep
+	// another thread's output, such as a -d error, out of its middle
+	flockfile(out_file);
 	_print_header(h, period_duration_us, total_cnt, out_file);
 
 	if (h->underflow_cnt > 0) {
@@ -222,6 +226,7 @@ histogram_print(const histogram_t* h, uint64_t period_duration_us, FILE* out_fil
 	}
 
 	fprintf(out_file, "\n");
+	funlockfile(out_file);
 }
 
 void
@@ -249,6 +254,9 @@ histogram_print_clear(histogram_t* h, uint64_t period_duration_us, FILE* out_fil
 	uint32_t overflow_cnt = atomic_exchange(&h->overflow_cnt, 0);
 	total_cnt += overflow_cnt;
 
+	// the line is printed in pieces, so hold the stream until it ends to keep
+	// another thread's output, such as a -d error, out of its middle
+	flockfile(out_file);
 	_print_header(h, period_duration_us, total_cnt, out_file);
 
 	if (underflow_cnt > 0) {
@@ -275,6 +283,7 @@ histogram_print_clear(histogram_t* h, uint64_t period_duration_us, FILE* out_fil
 	}
 
 	fprintf(out_file, "\n");
+	funlockfile(out_file);
 
 	cf_free(cnts);
 }

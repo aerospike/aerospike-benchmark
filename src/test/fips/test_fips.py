@@ -13,7 +13,8 @@ import pytest
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.."))
 SERVER_IMAGE = "aerospike/aerospike-server-enterprise"
-SERVER_TAG = "8.2.0.0"
+# 8.2.1 accepts TLS 1.3 when the tls stanza allows it, as SERVER_CONF's does
+SERVER_TAG = "8.2.1.0"
 SERVER_READY_TIMEOUT = 60
 # the el9 package is built and tested on the image the release builds it on:
 # 9.6 ships OpenSSL 3.2.2, the oldest the package is tested against
@@ -53,6 +54,7 @@ network {{
 		cert-file /opt/work/server.pem
 		key-file /opt/work/server-key.pem
 		ca-file /opt/work/ca.pem
+		protocols TLSv1.2,+TLSv1.3
 	}}
 
 	service {{
@@ -102,7 +104,7 @@ def feature_key():
 	return key
 
 
-def closed_port():
+def free_port():
 	with socket.socket() as s:
 		s.bind(("127.0.0.1", 0))
 		return s.getsockname()[1]
@@ -115,7 +117,8 @@ def write(path, content):
 
 
 def openssl(*args):
-	subprocess.run(["openssl"] + list(args), check=True, capture_output=True)
+	subprocess.run(["openssl"] + list(args), check=True, capture_output=True,
+			timeout=60)
 
 
 def make_cert(dir, file, name, ca, usage):
@@ -195,9 +198,14 @@ def connect(port, container, user, password):
 				return client
 		except Exception:
 			container.reload()
-			if container.status != "running" or time.time() > deadline:
-				raise RuntimeError("FIPS test server on port %d is not ready:\n%s"
+			if container.status != "running":
+				raise RuntimeError("FIPS test server on port %d stopped:\n%s"
 						% (port, container.logs().decode(errors="replace")))
+
+		# also when the client connects but the cluster never becomes stable
+		if time.time() > deadline:
+			raise RuntimeError("FIPS test server on port %d never became stable:\n%s"
+					% (port, container.logs().decode(errors="replace")))
 		time.sleep(0.5)
 
 
@@ -211,10 +219,16 @@ def run_container(docker_client, name, labels, network, volumes):
 			volumes=volumes,
 			detach=True)
 
-	def run(cmd, fips=False):
-		result = container.exec_run(["bash", "-c", cmd],
+	def run(cmd, fips=False, timeout=120):
+		# exec_run has no time limit of its own, and returns the output only
+		# when the command exits
+		result = container.exec_run(
+				["timeout", "-k", "10", str(timeout), "bash", "-c", cmd],
 				environment=FIPS_ENV if fips else {})
-		return result.exit_code, result.output.decode(errors="replace")
+		out = result.output.decode(errors="replace")
+		if result.exit_code in (124, 137):
+			pytest.fail("timed out after %d s: %s\n%s" % (timeout, cmd, out))
+		return result.exit_code, out
 
 	return container, run
 
@@ -238,7 +252,7 @@ def cluster():
 		os.chmod(work, 0o755)
 		os.chmod(packages, 0o777)
 		make_certs(work)
-		port = closed_port()
+		port = free_port()
 		write(os.path.join(work, "aerospike.conf"), SERVER_CONF.format(
 			port=port, tls_port=TLS_PORT, tls_name=TLS_NAME, namespace=NAMESPACE))
 
@@ -266,9 +280,17 @@ def cluster():
 		cleanups.append(lambda: server.remove(force=True))
 
 		# the package build, the same steps as the release's el9 build
+		volumes = {ROOT: {"bind": "/asbench-src", "mode": "ro"},
+			packages: {"bind": "/packages", "mode": "rw"}}
+		if os.path.isfile(os.path.join(ROOT, ".git")):
+			# a git worktree: its .git file points into the main repository's
+			# git directory, which the build's git describe needs
+			common = subprocess.run(["git", "-C", ROOT, "rev-parse",
+				"--path-format=absolute", "--git-common-dir"], check=True,
+				capture_output=True, text=True, timeout=60).stdout.strip()
+			volumes[common] = {"bind": common, "mode": "ro"}
 		builder, build = run_container(docker_client, "build", labels,
-				network.name, {ROOT: {"bind": "/asbench-src", "mode": "ro"},
-					packages: {"bind": "/packages", "mode": "rw"}})
+				network.name, volumes)
 		cleanups.append(lambda: builder.remove(force=True))
 		# a script of its own, so that set -e stops it at the first failure:
 		# bash ignores -e in a command list joined with || or &&
@@ -291,9 +313,10 @@ def cluster():
 					"-lcrypto\n"
 				"chmod a+r /packages/*\n"
 				"EOF\n"
-				"bash /tmp/build.sh >/tmp/build.log 2>&1; rc=$?\n"
+				# bounded inside, so that the tail still runs on a timeout
+				"timeout 900 bash /tmp/build.sh >/tmp/build.log 2>&1; rc=$?\n"
 				"[ $rc -eq 0 ] || tail -60 /tmp/build.log\n"
-				"exit $rc")
+				"exit $rc", timeout=960)
 		assert(rc == 0), "building the el9 package failed:\n%s" % out
 
 		admin = connect(port, server, "admin", "admin")
@@ -307,17 +330,17 @@ def cluster():
 		server_ip = server.attrs["NetworkSettings"]["Networks"][network.name][
 			"IPAddress"]
 
-		# a clean container, as a user's host would be: its OpenSSL is the
-		# image's, and installing the package mustn't change it
+		# the client container is clean, as a user's host would be. Its OpenSSL
+		# is the image's, and installing the package must not change it.
 		client, run = run_container(docker_client, "client", labels,
 				network.name, {packages: {"bind": "/packages", "mode": "ro"},
 					work: {"bind": "/certs", "mode": "ro"}})
 		cleanups.append(lambda: client.remove(force=True))
 		rc, image_openssl = run("rpm -q openssl-libs")
 		assert(rc == 0), image_openssl
-		rc, out = run("dnf -y install --setopt=install_weak_deps=False "
+		rc, out = run("timeout 300 dnf -y install --setopt=install_weak_deps=False "
 				"/packages/aerospike-asbench-*.rpm >/tmp/install.log 2>&1 || "
-				"{ tail -40 /tmp/install.log; exit 1; }")
+				"{ tail -40 /tmp/install.log; exit 1; }", timeout=360)
 		assert(rc == 0), "installing the el9 package failed:\n%s" % out
 
 		def tls(key="%s-key.pem" % PKI_USER):
@@ -393,10 +416,17 @@ def test_asbench_loads_the_hosts_openssl(cluster):
 
 @pytest.mark.parametrize("mode", ["", "--async"], ids=["sync", "async"])
 def test_pki_login_writes_over_tls(cluster, mode):
-	rc, out, set_name = cluster.asbench("--auth PKI " + mode)
+	"""
+	In FIPS mode, a PKI login writes over TLS 1.3, which the server allows and
+	asbench offers by default.
+	"""
+	rc, out, set_name = cluster.asbench("--auth PKI --tls-log-session-info " +
+			mode)
 
 	assert(rc == 0), out
 	assert(cluster.records(set_name) == KEYS), out
+	assert("TLS version: TLSv1.3" in out), out
+	assert("TLS version: TLSv1.2" not in out), out
 
 
 def test_password_login_to_a_server_not_in_fips_mode(cluster):

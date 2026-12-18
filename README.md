@@ -47,6 +47,8 @@ To statically link the benchmark tool to external libraries, pass `<LIB_NAME>_ST
 
 For example, for static linking against OpenSSL, with libssl.a and libcrypto.a in the directory /usr/local/lib, compile with `OPENSSL_STATIC_PATH=/usr/local/lib`.
 
+On Linux, asbench is linked as a position-independent executable (PIE), so these static libraries must be built position independent: configure libuv, libev and libevent with `--with-pic`, and OpenSSL with `-fPIC`. To link static libraries that aren't, add `PIE_LDFLAGS=-no-pie`. The packages are always PIE.
+
 
 ### Running Tests and Coverage
 
@@ -395,6 +397,16 @@ make synth-data-check   # verify the committed tables match the pinned commits
 ```
 
 The upstream license texts are included in [LICENSE.md](LICENSE.md).
+
+## TLS and connections
+
+asbench 2.4.0 is built with the Aerospike C client 8.0.0, which changes some connection behavior:
+
+* **TLS versions.** By default asbench offers TLS 1.2 and TLS 1.3, and uses TLS 1.3 when the server allows it. A `--tls-protocols` list allows TLS 1.3 only if it names `TLSv1.3` or uses `all`, so `--tls-protocols TLSv1.2` alone pins TLS 1.2, and fails against a node that accepts only TLS 1.3. To allow both, use `TLSv1.2,+TLSv1.3`, or leave out `--tls-protocols`.
+* **TLS cipher suites.** A `--tls-cipher-suite` list may mix TLS 1.2 cipher names and TLS 1.3 suite names, such as `TLS_AES_256_GCM_SHA384`. A list with no TLS 1.3 name leaves TLS 1.3 on OpenSSL's default suites, and logs a warning while TLS 1.3 is allowed.
+* **TLS names.** A TLS name must match a SAN `dNSName` or `iPAddress` of the server's certificate (RFC 9525), with a wildcard only as a whole left-most `*.` label. A name that matches only the certificate's CN, an IP address given as text, or another wildcard shape still connects, but logs a deprecation warning, and will fail with a future major release of the client.
+* **New nodes.** A new peer node must connect and log in within one tend interval (`--tender-interval`, 1000 ms by default), and within asbench's 10 s login timeout when a user is set, or `--connect-timeout` when none is. For slow logins, such as LDAP, raise `--tender-interval`. Otherwise the peers never join: connecting fails with `Peers not reachable`, or a node that joins during the run fails with `Failed to connect to peer`.
+* **Zero timeouts.** With every socket and total timeout set to 0, a sync connect to a node without TLS gives up after 2 seconds, and that failure counts toward `--max-error-rate`.
 
 ## FIPS mode
 

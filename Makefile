@@ -53,11 +53,21 @@ else
 endif
 endif
 
-# Hardening. Not every distro's compiler turns these on by itself: Ubuntu's
-# adds most of them, EL's, Amazon Linux's and Debian's few or none. The
-# libraries built from modules/ get them too, since they parse what the server
-# and the workload file send. build_package.sh checks the packaged binary.
-HARDEN_CFLAGS = -fstack-protector-strong -D_FORTIFY_SOURCE=2
+# Hardening. Not every distro's compiler turns these on by itself. Ubuntu's
+# adds stack protection and _FORTIFY_SOURCE, at level 3 from 24.04 and 2
+# before, and the build keeps the compiler's level where it has one. EL's,
+# Amazon Linux's and Debian's add little or none, so the build sets
+# _FORTIFY_SOURCE=2 there.
+#
+# The libraries built from modules/ get these flags too, since they parse what
+# the server and the workload file send, with two exceptions inside
+# libaerospike.a. mod-lua's build compiles Lua with -fno-stack-protector. The C
+# client passes mod-lua its own flags instead of these, so mod-lua has stack
+# protection only where the compiler adds it by default, as on Ubuntu.
+#
+# build_package.sh checks asbench's own objects and the bundled libraries.
+FORTIFY_DEFAULT := $(shell echo | $(CC) -O2 -dM -E - 2>/dev/null | grep -c _FORTIFY_SOURCE)
+HARDEN_CFLAGS = -fstack-protector-strong $(if $(filter-out 0,$(FORTIFY_DEFAULT)),,-D_FORTIFY_SOURCE=2)
 # for the libraries whose own builds set no optimization, which
 # _FORTIFY_SOURCE needs
 DEP_CFLAGS = -O2 $(HARDEN_CFLAGS)
@@ -162,8 +172,12 @@ LDFLAGS += -lpthread
 ifeq ($(OS),Linux)
   LDFLAGS += -lrt -ldl
   # position independent, relocations resolved and made read-only at startup,
-  # and a stack that can't be executed
-  LDFLAGS += -pie -Wl,-z,relro,-z,now -Wl,-z,noexecstack
+  # and a stack that can't be executed. Static libraries given with
+  # *_STATIC_PATH must then be built position independent; for ones that
+  # aren't, build with PIE_LDFLAGS=-no-pie (build_package.sh refuses to
+  # package that build).
+  PIE_LDFLAGS ?= -pie
+  LDFLAGS += $(PIE_LDFLAGS) -Wl,-z,relro,-z,now -Wl,-z,noexecstack
 else ifeq ($(OS),FreeBSD)
   LDFLAGS += -lrt
 endif
@@ -316,8 +330,9 @@ target/lib/libcyaml.a: $(DIR_LIBCYAML_BUILD)/libcyaml.a | target/lib
 	cp $< $@
 
 # On macOS the C client looks for OpenSSL's headers only under Homebrew's
-# unversioned openssl, which a host with just openssl@3 doesn't have, so it gets
-# the headers of the OpenSSL asbench links.
+# unversioned openssl. A host with just openssl@3 doesn't have that, so the C
+# client's build fails there. The Makefile passes it the headers of the OpenSSL
+# asbench links instead.
 C_CLIENT_CFLAGS = $(HARDEN_CFLAGS) $(if $(OPENSSL_INCLUDE),-I$(OPENSSL_INCLUDE))
 
 $(C_CLIENT_LIB):

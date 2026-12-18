@@ -1,9 +1,11 @@
 /*
- * Reports what the OpenSSL this program loads offers, for the FIPS tests: whether
- * its default properties ask for FIPS, whether the FIPS provider is available,
- * and whether it serves SHA-256 and MD5. Built in the package build container
- * and run in the test container, which has no compiler and keeps its own
- * OpenSSL: installing the openssl command line tool would upgrade it.
+ * For the FIPS tests, reports whether the OpenSSL this program loads asks for
+ * FIPS by default, whether its FIPS provider is available, and whether it
+ * serves SHA-256 and MD5.
+ *
+ * The test container has no compiler, so the probe is built in the package
+ * build container. It keeps its own OpenSSL, since installing the openssl
+ * command line tool would upgrade it.
  */
 
 #include <stdio.h>

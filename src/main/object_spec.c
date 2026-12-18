@@ -378,9 +378,8 @@ obj_spec_parse(struct obj_spec_s* base_obj, const char* obj_spec_str)
 		base_obj->valid = false;
 	}
 
-	// on failure _parse_bin_types has destroyed bin_specs with the rest of its
-	// state: destroying it again freed its buffer twice once it had outgrown
-	// the stack, so any parse error in a spec of more than 8 bins aborted
+	// on failure _parse_bin_types has already destroyed bin_specs with the
+	// rest of its state
 	if (!err) {
 		as_vector_destroy(&bin_specs);
 	}

@@ -17,7 +17,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import types
 import aerospike
 import docker
 import atexit
@@ -374,7 +373,7 @@ def _start_cluster():
 		init_state_dirs()
 
 		temp_file = absolute_path("aerospike.conf")
-		mount_dir = absolute_path(WORK_DIRECTORY)
+		work_dir = absolute_path(WORK_DIRECTORY)
 
 		first_base = PORT
 		for index in range(1, N_NODES + 1):
@@ -382,7 +381,7 @@ def _start_cluster():
 			conf_file = create_conf_file(temp_file, base,
 					None if index == 1 else (SERVER_IP, first_base),
 					index)
-			cmd = '/usr/bin/asd --foreground --config-file %s --instance %s' % (CONTAINER_DIR + '/' + get_file(conf_file, base=mount_dir), str(index - 1))
+			cmd = '/usr/bin/asd --foreground --config-file %s --instance %s' % (CONTAINER_DIR + '/' + get_file(conf_file, base=work_dir), str(index - 1))
 			print('running in docker: %s' % cmd)
 			container = DOCKER_CLIENT.containers.run(SERVER_IMAGE,
 					command=cmd,
@@ -390,7 +389,7 @@ def _start_cluster():
 						str(base + i) + '/tcp': str(base + i)
 						for i in range(PORTS_PER_NODE)
 					},
-					volumes={ mount_dir: { 'bind': CONTAINER_DIR, 'mode': 'rw' } },
+					volumes={ work_dir: { 'bind': CONTAINER_DIR, 'mode': 'rw' } },
 					labels={ CONTAINER_LABEL: SESSION_ID,
 						CONTAINER_OWNER_LABEL: str(os.getpid()) },
 					tty=True, detach=True, name='%s-%d' % (SESSION_ID, index))
@@ -506,7 +505,12 @@ def reset():
 	INDEXES = []
 
 
-def run_benchmark(args, ip=None, port=PORT, expect_success=True, do_reset=True):
+# the longest asbench run in the tests takes about 15 s; a hung one fails here
+RUN_TIMEOUT = 120
+
+
+def run_benchmark(args, ip=None, port=PORT, expect_success=True, do_reset=True,
+		*, timeout=RUN_TIMEOUT):
 	global SERVER_IP
 
 	start(do_reset=do_reset)
@@ -522,11 +526,12 @@ def run_benchmark(args, ip=None, port=PORT, expect_success=True, do_reset=True):
 	cmd += ["test_target/asbench", "-h", f"{ip}:{port}", "-n", NAMESPACE, "-s", SET] + args
 
 	print("executing:", ' '.join(cmd))
+	# a TimeoutExpired is not caught, so a hang fails the test either way
 	if expect_success:
-		subprocess.check_call(cmd, cwd=directory)
+		subprocess.check_call(cmd, cwd=directory, timeout=timeout)
 	else:
 		try:
-			subprocess.check_call(cmd, cwd=directory)
+			subprocess.check_call(cmd, cwd=directory, timeout=timeout)
 		except subprocess.CalledProcessError:
 			pass
 		else:
@@ -951,7 +956,8 @@ def get_records(key_start, key_end):
 		recs[key] = {name: normalize(v) for name, v in record[2].items()}
 	return recs
 
-def run_benchmark_output(args, ip=None, port=PORT, do_reset=True):
+def run_benchmark_output(args, ip=None, port=PORT, do_reset=True, *,
+		timeout=RUN_TIMEOUT):
 	start(do_reset=do_reset)
 	directory = absolute_path("../../..")
 	if ip is None:
@@ -959,8 +965,13 @@ def run_benchmark_output(args, ip=None, port=PORT, do_reset=True):
 	cmd = ["test_target/asbench", "-h", f"{ip}:{port}", "-n", NAMESPACE, "-s",
 			SET] + args
 	print("executing:", ' '.join(cmd))
-	proc = subprocess.run(cmd, cwd=directory, stdout=subprocess.PIPE,
-			stderr=subprocess.STDOUT, text=True)
+	try:
+		proc = subprocess.run(cmd, cwd=directory, stdout=subprocess.PIPE,
+				stderr=subprocess.STDOUT, text=True, timeout=timeout)
+	except subprocess.TimeoutExpired as e:
+		# pytest shows only the exception's message; e.output is bytes or None
+		print((e.output or b"").decode(errors="replace"))
+		raise
 	print(proc.stdout)
 	return proc.returncode, proc.stdout
 
@@ -970,6 +981,7 @@ def _stats(kind):
 
 READ_STATS = _stats("read")
 WRITE_STATS = _stats("write")
+UDF_STATS = _stats("udf")
 
 
 def _totals(stats, out):
@@ -983,7 +995,9 @@ def _totals(stats, out):
 def read_totals(out):
 	"""
 	The read hits, misses, timeouts and errors that asbench's periodic stats
-	lines in out add up to.
+	lines in out add up to. The lines give per-second rates, each over its
+	measured period, so each line but the last can be off by one from the
+	count it covers.
 	"""
 	return _totals(READ_STATS, out)
 
@@ -993,6 +1007,20 @@ def write_totals(out):
 	The same for writes, which include deletes.
 	"""
 	return _totals(WRITE_STATS, out)
+
+
+def udf_totals(out):
+	"""
+	The same for UDF calls.
+	"""
+	return _totals(UDF_STATS, out)
+
+
+def stats_lines(stats, out):
+	"""
+	The number of stats lines in out with a part that stats matches.
+	"""
+	return len(stats.findall(out))
 
 
 def create_index(kind, bin_name, index_name, index_type=None):

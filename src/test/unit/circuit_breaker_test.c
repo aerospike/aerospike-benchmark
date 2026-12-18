@@ -109,6 +109,13 @@ client_keeps(int rate, int window)
 }
 
 
+// NULL in a case table means the option is left out
+static const char*
+arg_or_unset(const char* arg)
+{
+	return arg != NULL ? arg : "(unset)";
+}
+
 START_TEST(defaults_are_the_clients)
 {
 	args_t args;
@@ -146,7 +153,8 @@ START_TEST(ratio_from_1_to_100_accepted)
 		int rv = parse(&args, cases[i][0], cases[i][1]);
 
 		ck_assert_msg(rv == 0, "%s/%s: set_args returned %d: %s",
-				cases[i][0], cases[i][1], rv, out_buf);
+				arg_or_unset(cases[i][0]), arg_or_unset(cases[i][1]), rv,
+				out_buf);
 		ck_assert_str_eq(out_buf, "");
 		ck_assert_msg(client_keeps(args.max_error_rate,
 					args.error_rate_window), "client resets %d/%d",
@@ -159,7 +167,7 @@ END_TEST
 START_TEST(ratio_outside_1_to_100_refused)
 {
 	const char* cases[][3] = {
-		// The old default, which the help said meant no limit.
+		// Guards --max-error-rate 0, which scripts written for "no limit" still pass.
 		{ "0", NULL, "--max-error-rate: 0 is not between 1 and 100 "
 			"(1 to 100 times --error-rate-window 1)\n" },
 		{ "101", NULL, "--max-error-rate: 101 is not between 1 and 100 "
@@ -181,8 +189,8 @@ START_TEST(ratio_outside_1_to_100_refused)
 		args_t args;
 		int rv = parse(&args, cases[i][0], cases[i][1]);
 
-		ck_assert_msg(rv != 0, "%s/%s: set_args accepted it", cases[i][0],
-				cases[i][1]);
+		ck_assert_msg(rv != 0, "%s/%s: set_args accepted it",
+				arg_or_unset(cases[i][0]), arg_or_unset(cases[i][1]));
 		ck_assert_str_eq(out_buf, cases[i][2]);
 		ck_assert_msg(!client_keeps(args.max_error_rate,
 					args.error_rate_window), "client keeps %d/%d",
@@ -216,8 +224,8 @@ START_TEST(bad_values_refused)
 		args_t args;
 		int rv = parse(&args, cases[i][0], cases[i][1]);
 
-		ck_assert_msg(rv != 0, "%s/%s: set_args accepted it", cases[i][0],
-				cases[i][1]);
+		ck_assert_msg(rv != 0, "%s/%s: set_args accepted it",
+				arg_or_unset(cases[i][0]), arg_or_unset(cases[i][1]));
 		ck_assert_str_eq(out_buf, cases[i][2]);
 		_free_args(&args);
 	}

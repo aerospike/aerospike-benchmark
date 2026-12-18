@@ -9,6 +9,8 @@ on:
 jobs:
   build:
     runs-on: ubuntu-22.04
+    # the slowest recent run took about 16 minutes; a hung asbench stops here
+    timeout-minutes: 45
     strategy:
       matrix: 
         ev-lib: [libev, libuv, libevent]
@@ -59,7 +61,7 @@ jobs:
         cache-name: libcheck
       with:
         path: check-${{ env.LIBCHECK_VERSION }}
-        key: check-${{ env.LIBCHECK_VERSION }}-v2-${{ runner.os }}
+        key: check-${{ env.LIBCHECK_VERSION }}-${{ env.LIBCHECK_COMMIT }}-v2-${{ runner.os }}
     - name: Build libcheck
       id: build-libcheck
       if: steps.cache-libcheck.outputs.cache-hit != 'true'

@@ -62,13 +62,15 @@ def connect(port, container):
 @pytest.fixture(scope="module")
 def certs():
 	dir = tempfile.mkdtemp(prefix="asbench-tls-certs-")
-	os.chmod(dir, 0o755)
-	ca = make_ca(dir, "ca")
-	cert, key = make_cert(dir, "server", ca, "DNS:" + TLS_NAME)
-	shutil.move(cert, os.path.join(dir, "server.pem"))
-	shutil.move(key, os.path.join(dir, "server-key.pem"))
-	yield types.SimpleNamespace(dir=dir, ca=ca[0])
-	shutil.rmtree(dir, ignore_errors=True)
+	# removed however setup ends: it holds the unencrypted CA key
+	try:
+		os.chmod(dir, 0o755)
+		ca = make_ca(dir, "ca")
+		# server.pem and server-key.pem, which the node's config names
+		make_cert(dir, "server", ca, "DNS:" + TLS_NAME)
+		yield types.SimpleNamespace(dir=dir, ca=ca[0])
+	finally:
+		shutil.rmtree(dir, ignore_errors=True)
 
 
 def node(certs, protocols):
@@ -156,12 +158,16 @@ def write_records(node, args=()):
 	return proc.returncode, proc.stdout, records
 
 
-def test_default_options_use_tls13(tls13):
+# async TLS is separate code in the C client, so both modes run. The node
+# accepts only one version, so rc and records prove the async connections; the
+# "TLS version" lines come from the sync tend connections.
+@pytest.mark.parametrize("mode", [[], ["--async"]], ids=["sync", "async"])
+def test_default_options_use_tls13(tls13, mode):
 	"""
 	R19: against a node that accepts only TLS 1.3, asbench's default TLS
-	options connect over TLS 1.3 and the load completes.
+	options connect over TLS 1.3 and the load completes, sync and async.
 	"""
-	rc, out, records = write_records(tls13)
+	rc, out, records = write_records(tls13, mode)
 
 	assert(rc == 0), out
 	assert(records == KEYS), out
@@ -169,11 +175,12 @@ def test_default_options_use_tls13(tls13):
 	assert("TLS version: TLSv1.2" not in out), out
 
 
-def test_default_options_fall_back_to_tls12(tls12):
+@pytest.mark.parametrize("mode", [[], ["--async"]], ids=["sync", "async"])
+def test_default_options_fall_back_to_tls12(tls12, mode):
 	"""
 	Against a node without TLS 1.3, the default options connect over TLS 1.2.
 	"""
-	rc, out, records = write_records(tls12)
+	rc, out, records = write_records(tls12, mode)
 
 	assert(rc == 0), out
 	assert(records == KEYS), out
@@ -192,7 +199,7 @@ def test_tls13_only_works_on_a_tls13_node(tls13):
 def test_tls13_only_fails_on_a_tls12_node(tls12):
 	rc, out, records = write_records(tls12, ["--tls-protocols", "TLSv1.3"])
 
-	assert(rc != 0), out
+	assert(rc == 1), out
 	assert(CONNECT_FAILED in out), out
 	assert(records == 0), out
 
@@ -200,7 +207,7 @@ def test_tls13_only_fails_on_a_tls12_node(tls12):
 def test_tls12_only_fails_on_a_tls13_node(tls13):
 	rc, out, records = write_records(tls13, ["--tls-protocols", "TLSv1.2"])
 
-	assert(rc != 0), out
+	assert(rc == 1), out
 	assert(CONNECT_FAILED in out), out
 	assert(records == 0), out
 

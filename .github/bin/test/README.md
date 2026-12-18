@@ -19,7 +19,9 @@ bats .github/bin/test/test_execute.bats
 
 `test_execute.sh` is the same checks without bats; both share the assertions in
 `version_lib.sh`, which the macOS build job also uses to check the binary it is about to
-package.
+package, and the OpenSSL helpers in `openssl_lib.sh`. Set `EXPECTED_PACKAGE` to `deb` or
+`rpm`, as the Linux legs do, to fail the OpenSSL checks rather than skip them when asbench
+wasn't installed from that package.
 
 Both accept `EXPECTED_VERSION` to verify a package built from a revision other than the
 checkout you run them from. CI sets it to the workflow's `BUILD_VERSION`, which on a dev

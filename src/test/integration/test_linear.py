@@ -23,7 +23,8 @@ def test_linear_write_start_key_async():
 
 
 # TOOLS-4610: with --send-key, every record stores its user key, whether it's
-# written alone or in a batch, sync or async. Batch writes stored none.
+# written alone or in a batch, sync or async. The batch cases guard the batch
+# write policy carrying --send-key.
 @pytest.mark.parametrize("mode", [[], ["--batch-write-size", "10"],
 		["--async"], ["--batch-write-size", "10", "--async"]],
 		ids=["single", "batch", "single_async", "batch_async"])
@@ -61,8 +62,8 @@ def test_linear_write_overrun_warning(args, extra):
 	assert(len(lib.scan_records()) == int(args[1]) + extra)
 
 # TOOLS-4774: a linear insert stage's statistics lines count every write it
-# made, async too: the stage ends once its commands in flight have completed.
-# A batch counts once.
+# made, sync or async. An async stage ends only after every command it issued
+# has completed. A batch counts once.
 @pytest.mark.parametrize("mode, commands", [
 		([], 1000),
 		(["--async"], 1000),
@@ -74,6 +75,8 @@ def test_linear_write_reports_every_write(mode, commands):
 
 	assert(rc == 0), out
 	writes = lib.write_totals(out)
-	assert(writes.hits == commands), out
+	# rates, not counts: each line but the last can be off by one
+	slack = lib.stats_lines(lib.WRITE_STATS, out) - 1
+	assert(abs(writes.hits - commands) <= slack), out
 	assert(writes.misses == 0 and writes.errors == 0), out
 	lib.check_for_range(0, 1000)

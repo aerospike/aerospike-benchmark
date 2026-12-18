@@ -82,8 +82,8 @@ def test_linear_delete_subset_async_batch():
 
 
 # TOOLS-4720: a RUD workload with no write share still deletes, and a delete
-# records write latency. The write histograms didn't exist, so asbench crashed
-# with --latency or --output-file (exit 139).
+# records write latency, so the write histograms must exist with --latency or
+# --output-file.
 @pytest.mark.parametrize("latency", ["--latency", "--output-file"])
 @pytest.mark.parametrize("mode", [[], ["--async"]], ids=["sync", "async"])
 def test_random_deletes_without_writes(latency, mode):
@@ -153,15 +153,17 @@ def test_linear_delete_misses_missing_records(mode):
 
 	assert(rc == 0), out
 	writes = lib.write_totals(out)
-	assert(writes.hits == 50), out
-	assert(writes.misses == 50), out
+	# rates, not counts: each line but the last can be off by one
+	slack = lib.stats_lines(lib.WRITE_STATS, out) - 1
+	assert(abs(writes.hits - 50) <= slack), out
+	assert(abs(writes.misses - 50) <= slack), out
 	assert(writes.errors == 0), out
 	assert("Write error" not in out and "Delete error" not in out), out
 	assert(len(lib.scan_records()) == 0)
 
 # TOOLS-4774: a linear delete stage's statistics lines count every delete it
-# made, async too: the stage ends once its commands in flight have completed.
-# A batch counts once.
+# made, sync or async. An async stage ends only after every command it issued
+# has completed. A batch counts once.
 @pytest.mark.parametrize("mode, commands", [
 		([], 1000),
 		(["--async"], 1000),
@@ -174,6 +176,25 @@ def test_linear_delete_reports_every_delete(mode, commands):
 
 	assert(rc == 0), out
 	writes = lib.write_totals(out)
-	assert(writes.hits == commands), out
+	# rates, not counts: each line but the last can be off by one
+	slack = lib.stats_lines(lib.WRITE_STATS, out) - 1
+	assert(abs(writes.hits - commands) <= slack), out
 	assert(writes.misses == 0 and writes.errors == 0), out
 	assert(len(lib.scan_records()) == 0)
+
+
+# Every delete of a random stage sends the thread's one nil record, so it must
+# survive the stage's first delete. --random makes the stage random.
+@pytest.mark.parametrize("mode", [[], ["--async"]], ids=["sync", "async"])
+def test_random_deletes_keep_deleting(mode):
+	lib.run_benchmark(["--workload", "I", "--start-key", "0", "--keys", "1000"])
+	rc, out = lib.run_benchmark_output(["--workload", "RUD,0,0", "--random",
+			"--start-key", "0", "--keys", "1000", "--duration", "2", "-d"] + mode,
+			do_reset=False)
+
+	assert(rc == 0), out
+	writes = lib.write_totals(out)
+	assert(writes.hits > 1), out
+	assert(writes.errors == 0), out
+	assert("Delete error" not in out and "code=4" not in out), out
+	assert(len(lib.scan_records()) < 999)

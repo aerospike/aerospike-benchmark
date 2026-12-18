@@ -403,7 +403,7 @@ jobs:
 
       - name: Install build dependencies (Homebrew)
         run: |
-          # No automake: nothing in the build uses it, and on the Intel runners
+          # No automake. Nothing in the build uses it. On the Intel runners
           # Homebrew has no bottle for it, so it builds it from source and fails
           # whenever ftp.gnu.org times out.
           brew install libev openssl@3
@@ -669,6 +669,8 @@ jobs:
       - name: Verify installation
         env:
           EXPECTED_VERSION: ${{ needs.get-version.outputs.BUILD_VERSION }}
+          # the OpenSSL checks fail, not skip, if the package isn't detected
+          EXPECTED_PACKAGE: ${{ (startsWith(matrix.distro, 'ubuntu') || startsWith(matrix.distro, 'debian')) && 'deb' || 'rpm' }}
         run: bats .github/bin/test/test_execute.bats
 
   test-install-mac-and-execute:

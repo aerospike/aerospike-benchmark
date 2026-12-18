@@ -111,20 +111,22 @@ def assert_no_secret(out):
 @pytest.fixture(scope="session")
 def files():
 	dir = lib.mount_dir("asbench-sa")
-	key = os.path.join(dir, "key.pem")
-	make_key(key, SECRET)
-	parsed_looking_key = os.path.join(dir, "key-parsed-looking.pem")
-	make_key(parsed_looking_key, PARSED_LOOKING_SECRET)
-	prompted_key = os.path.join(dir, "key-prompted.pem")
-	make_key(prompted_key, PROMPTED)
-	piped_key = os.path.join(dir, "key-piped.pem")
-	make_key(piped_key, PIPED)
+	# removed however setup ends: it holds the encrypted test keys
+	try:
+		key = os.path.join(dir, "key.pem")
+		make_key(key, SECRET)
+		parsed_looking_key = os.path.join(dir, "key-parsed-looking.pem")
+		make_key(parsed_looking_key, PARSED_LOOKING_SECRET)
+		prompted_key = os.path.join(dir, "key-prompted.pem")
+		make_key(prompted_key, PROMPTED)
+		piped_key = os.path.join(dir, "key-piped.pem")
+		make_key(piped_key, PIPED)
 
-	yield types.SimpleNamespace(dir=dir, key=key,
-			parsed_looking_key=parsed_looking_key, prompted_key=prompted_key,
-			piped_key=piped_key, missing=os.path.join(dir, "missing.pem"))
-
-	shutil.rmtree(dir, ignore_errors=True)
+		yield types.SimpleNamespace(dir=dir, key=key,
+				parsed_looking_key=parsed_looking_key, prompted_key=prompted_key,
+				piped_key=piped_key, missing=os.path.join(dir, "missing.pem"))
+	finally:
+		shutil.rmtree(dir, ignore_errors=True)
 
 
 def wait_for_agent(container, port, tls, timeout=60):
