@@ -378,7 +378,12 @@ obj_spec_parse(struct obj_spec_s* base_obj, const char* obj_spec_str)
 		base_obj->valid = false;
 	}
 
-	as_vector_destroy(&bin_specs);
+	// on failure _parse_bin_types has destroyed bin_specs with the rest of its
+	// state: destroying it again freed its buffer twice once it had outgrown
+	// the stack, so any parse error in a spec of more than 8 bins aborted
+	if (!err) {
+		as_vector_destroy(&bin_specs);
+	}
 	as_vector_destroy(&bin_names);
 	return err;
 }
@@ -1146,6 +1151,15 @@ _parse_bin_types(as_vector* bin_specs, as_vector* bin_names, uint32_t* n_bins,
 									_print_parse_error("Dangling ',' at end of map "
 											"declaration",
 											obj_spec_str, str);
+									// the last pair is complete, but at MAP_KEY
+									// _destroy_consumer_states takes it for
+									// one just reserved, so free it here
+									struct bin_spec_kv_pair_s* kv_pair =
+										(struct bin_spec_kv_pair_s*)
+										as_vector_get(state->list_builder,
+												state->list_builder->size - 1);
+									bin_spec_free(&kv_pair->key);
+									bin_spec_free(&kv_pair->val);
 									_destroy_consumer_states(state);
 									return -1;
 								}
@@ -1612,11 +1626,15 @@ _parse_bin_types(as_vector* bin_specs, as_vector* bin_names, uint32_t* n_bins,
 
 		switch (type) {
 			case CONSUMER_TYPE_LIST:
+				// bin_spec is complete now, but _destroy_consumer_states skips
+				// the last element of a list as one just reserved, so each
+				// error below frees it first
 				state->list_len += bin_spec->n_repeats;
 				// check for overflow
 				if (state->list_len < bin_spec->n_repeats) {
 					_print_parse_error("Too many elements in a list (> 2**32)",
 							obj_spec_str, str);
+					bin_spec_free(bin_spec);
 					_destroy_consumer_states(state);
 					return -1;
 				}
@@ -1628,6 +1646,19 @@ _parse_bin_types(as_vector* bin_specs, as_vector* bin_names, uint32_t* n_bins,
 					if (*str == ' ') {
 						str++;
 					}
+
+					// another element must follow the ','; otherwise the loop
+					// head would see the delimiter and close the list,
+					// dropping the dangling comma without a word
+					if (*str == delim) {
+						_print_parse_error(delim == '\0' ?
+								"Dangling ',' after the last bin specifier" :
+								"Dangling ',' at end of list declaration",
+								obj_spec_str, str);
+						bin_spec_free(bin_spec);
+						_destroy_consumer_states(state);
+						return -1;
+					}
 				}
 				else {
 					// allow a space before the ']'
@@ -1638,6 +1669,7 @@ _parse_bin_types(as_vector* bin_specs, as_vector* bin_names, uint32_t* n_bins,
 					if (*str != delim) {
 						_print_parse_error("Expect ',' separating bin specifiers in a list",
 								obj_spec_str, str);
+						bin_spec_free(bin_spec);
 						_destroy_consumer_states(state);
 						return -1;
 					}

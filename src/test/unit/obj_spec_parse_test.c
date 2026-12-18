@@ -425,6 +425,9 @@ DEFINE_TCASE(test_empty_list, "[]");
 DEFINE_FAILING_TCASE(test_unterminated_list, "[S10,I3", "unterminated list");
 DEFINE_FAILING_TCASE(test_unterminated_list_v2, "[S10,I3,", "unterminated list");
 DEFINE_FAILING_TCASE(test_unopened_list, "I3]", "unopened list");
+DEFINE_FAILING_TCASE(test_list_trailing_comma, "[I,]", "dangling ',' at end of list");
+DEFINE_FAILING_TCASE(test_list_trailing_comma_space, "[I, ]", "dangling ',' at end of list");
+DEFINE_FAILING_TCASE(test_list_in_map_trailing_comma, "{I:[I,]}", "dangling ',' at end of list");
 
 
 /*
@@ -468,6 +471,9 @@ DEFINE_FAILING_TCASE(test_unopened_map, "I3:S10}", "unopened map");
 DEFINE_FAILING_TCASE(test_unopened_map_v2, ":S10}", "unopened map");
 DEFINE_FAILING_TCASE(test_unopened_map_v3, "S10}", "unopened map");
 DEFINE_FAILING_TCASE(test_unopened_map_v4, "}", "unopened map");
+DEFINE_FAILING_TCASE(test_map_trailing_comma, "{I:I,}", "dangling ',' at end of map");
+DEFINE_FAILING_TCASE(test_map_trailing_comma_space, "{I:I, }", "dangling ',' at end of map");
+DEFINE_FAILING_TCASE(test_map_trailing_comma_list, "{I:[I],}", "dangling ',' at end of map");
 
 /*
  * maps with multiple entries test cases
@@ -490,6 +496,16 @@ DEFINE_TCASE(test_many_bins, "I1, I2, I3, I4, S1, S2, S3, S4, D, b, B1, B2, B3, 
 DEFINE_TCASE(test_repeated_bins, "I1, I1, D, D, S10, S10, B5, B5, b, b");
 DEFINE_FAILING_TCASE(test_no_commas, "I1D", "need commas separating tokens");
 DEFINE_FAILING_TCASE(test_spaces, "I1 D", "need commas separating tokens");
+DEFINE_FAILING_TCASE(test_trailing_comma, "I,", "dangling ',' after the last bin");
+DEFINE_FAILING_TCASE(test_trailing_comma_space, "I, ", "dangling ',' after the last bin");
+DEFINE_FAILING_TCASE(test_trailing_comma_named, "a=I,", "dangling ',' after the last bin");
+DEFINE_FAILING_TCASE(test_trailing_comma_after_list, "I, [I],", "dangling ',' after the last bin");
+// more than 8 bins outgrow the parser's stack buffer, which a parse error
+// used to free twice
+DEFINE_FAILING_TCASE(test_many_bins_trailing_comma,
+		"I1, I2, I3, I4, S1, S2, S3, S4, D, b,", "dangling ',' after the last bin");
+DEFINE_FAILING_TCASE(test_many_bins_no_commas,
+		"I1, I2, I3, I4, S1, S2, S3, S4, D, b B1", "need commas separating tokens");
 
 
 /*
@@ -1174,6 +1190,9 @@ obj_spec_suite(void)
 	tcase_add_ftest(tc_list, test_unterminated_list);
 	tcase_add_ftest(tc_list, test_unterminated_list_v2);
 	tcase_add_ftest(tc_list, test_unopened_list);
+	tcase_add_ftest(tc_list, test_list_trailing_comma);
+	tcase_add_ftest(tc_list, test_list_trailing_comma_space);
+	tcase_add_ftest(tc_list, test_list_in_map_trailing_comma);
 	suite_add_tcase(s, tc_list);
 
 	tc_map = tcase_create("Map");
@@ -1215,6 +1234,9 @@ obj_spec_suite(void)
 	tcase_add_ftest(tc_map, test_unopened_map_v2);
 	tcase_add_ftest(tc_map, test_unopened_map_v3);
 	tcase_add_ftest(tc_map, test_unopened_map_v4);
+	tcase_add_ftest(tc_map, test_map_trailing_comma);
+	tcase_add_ftest(tc_map, test_map_trailing_comma_space);
+	tcase_add_ftest(tc_map, test_map_trailing_comma_list);
 	suite_add_tcase(s, tc_map);
 
 	tc_multi_map_entries = tcase_create("Multiple Map Entries");
@@ -1235,6 +1257,12 @@ obj_spec_suite(void)
 	tcase_add_ptest(tc_multi_bins, test_repeated_bins);
 	tcase_add_ftest(tc_multi_bins, test_no_commas);
 	tcase_add_ftest(tc_multi_bins, test_spaces);
+	tcase_add_ftest(tc_multi_bins, test_trailing_comma);
+	tcase_add_ftest(tc_multi_bins, test_trailing_comma_space);
+	tcase_add_ftest(tc_multi_bins, test_trailing_comma_named);
+	tcase_add_ftest(tc_multi_bins, test_trailing_comma_after_list);
+	tcase_add_ftest(tc_multi_bins, test_many_bins_trailing_comma);
+	tcase_add_ftest(tc_multi_bins, test_many_bins_no_commas);
 	suite_add_tcase(s, tc_multi_bins);
 
 	tc_nested = tcase_create("Nested lists/maps");
