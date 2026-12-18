@@ -1585,9 +1585,8 @@ linear_writes_async(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord,
 		thr_coordinator_sleep(coord, &wake_time);
 	}
 
-	// once we've written everything, there's nothing left to do, so tell
-	// coord we're done and exit
-	thr_coordinator_complete(coord);
+	// do_async_workload() tells coord we're done once the commands in flight
+	// have completed
 }
 
 LOCAL_HELPER void
@@ -1727,9 +1726,8 @@ linear_deletes_async(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord,
 		thr_coordinator_sleep(coord, &wake_time);
 	}
 
-	// once we've written everything, there's nothing left to do, so tell
-	// coord we're done and exit
-	thr_coordinator_complete(coord);
+	// do_async_workload() tells coord we're done once the commands in flight
+	// have completed
 }
 
 LOCAL_HELPER void
@@ -2255,6 +2253,14 @@ do_async_workload(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord,
 		queue_pop_wait(&adata_q);
 	}
 	queue_free(&adata_q);
+
+	// a linear stage is done once every command it issued has completed, and
+	// not before: the stage's last stats line prints as soon as coord hears
+	// it's done, so commands still in flight then were never reported
+	if (stage->workload.type == WORKLOAD_TYPE_I ||
+			stage->workload.type == WORKLOAD_TYPE_D) {
+		thr_coordinator_complete(coord);
+	}
 
 	// free the async_data structs
 	cf_free(adatas);

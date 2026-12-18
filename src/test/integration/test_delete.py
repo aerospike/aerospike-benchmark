@@ -144,8 +144,7 @@ def test_deletes_of_missing_records_are_misses(mode):
 	assert("Write error" not in out and "Delete error" not in out), out
 
 # A linear delete over keys half of which exist misses the ones that don't,
-# here the first half. (An async linear stage's last statistics line can leave
-# out its last commands, so the test counts no exact hits.)
+# here the first half.
 @pytest.mark.parametrize("mode", [[], ["--async"]], ids=["sync", "async"])
 def test_linear_delete_misses_missing_records(mode):
 	lib.run_benchmark(["--workload", "I", "--start-key", "50", "--keys", "50"])
@@ -154,7 +153,27 @@ def test_linear_delete_misses_missing_records(mode):
 
 	assert(rc == 0), out
 	writes = lib.write_totals(out)
-	assert(writes.misses > 0), out
+	assert(writes.hits == 50), out
+	assert(writes.misses == 50), out
 	assert(writes.errors == 0), out
 	assert("Write error" not in out and "Delete error" not in out), out
+	assert(len(lib.scan_records()) == 0)
+
+# TOOLS-4774: a linear delete stage's statistics lines count every delete it
+# made, async too: the stage ends once its commands in flight have completed.
+# A batch counts once.
+@pytest.mark.parametrize("mode, commands", [
+		([], 1000),
+		(["--async"], 1000),
+		(["--async", "--batch-delete-size", "10"], 100)],
+		ids=["sync", "async", "async_batch"])
+def test_linear_delete_reports_every_delete(mode, commands):
+	lib.run_benchmark(["--workload", "I", "--start-key", "0", "--keys", "1000"])
+	rc, out = lib.run_benchmark_output(["--workload", "DB", "--start-key", "0",
+			"--keys", "1000", "-z", "1"] + mode, do_reset=False)
+
+	assert(rc == 0), out
+	writes = lib.write_totals(out)
+	assert(writes.hits == commands), out
+	assert(writes.misses == 0 and writes.errors == 0), out
 	assert(len(lib.scan_records()) == 0)
