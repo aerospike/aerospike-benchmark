@@ -59,3 +59,21 @@ def test_linear_write_overrun_warning(args, extra):
 	assert([int(n) if n else None for n in WRITE_OVERRUN.findall(out)] ==
 			([extra] if extra else [])), out
 	assert(len(lib.scan_records()) == int(args[1]) + extra)
+
+# TOOLS-4774: a linear insert stage's statistics lines count every write it
+# made, async too: the stage ends once its commands in flight have completed.
+# A batch counts once.
+@pytest.mark.parametrize("mode, commands", [
+		([], 1000),
+		(["--async"], 1000),
+		(["--async", "--batch-write-size", "10"], 100)],
+		ids=["sync", "async", "async_batch"])
+def test_linear_write_reports_every_write(mode, commands):
+	rc, out = lib.run_benchmark_output(["--workload", "I", "--start-key", "0",
+			"--keys", "1000", "-z", "1"] + mode)
+
+	assert(rc == 0), out
+	writes = lib.write_totals(out)
+	assert(writes.hits == commands), out
+	assert(writes.misses == 0 and writes.errors == 0), out
+	lib.check_for_range(0, 1000)
