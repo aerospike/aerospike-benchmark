@@ -73,7 +73,7 @@ The integration tests start a two node Aerospike cluster in Docker and need `pyt
 
 The Secret Agent tests against a secured Enterprise server, and the TLS tests against Enterprise nodes that accept only TLS 1.3 or only TLS 1.2, also need a feature key: `export FEATKEY=$(base64 < features.conf)`. Without it they are skipped, or fail when `CI` is set.
 
-The FIPS tests build asbench from the working tree in a RHEL 9 container and run it with that container's OpenSSL forced into FIPS mode, against a TLS server that requires client certificates. They need the same feature key and are not part of `make test`:
+The FIPS tests build the el9 package from the working tree the way the release builds it, install it in a clean RHEL 9.6 container, which keeps that image's OpenSSL 3.2.2, and run it with that OpenSSL forced into FIPS mode against a TLS server that requires client certificates. The server isn't in FIPS mode, which a test container can't put it in, so the tests cover asbench's side of FIPS mode only. They need the same feature key and are not part of `make test`:
 
 ```sh
 make fips
@@ -395,6 +395,15 @@ make synth-data-check   # verify the committed tables match the pinned commits
 ```
 
 The upstream license texts are included in [LICENSE.md](LICENSE.md).
+
+## FIPS mode
+
+On Linux, asbench uses the operating system's OpenSSL. It loads `libssl` and `libcrypto` from the host, and its packages declare them (`openssl-libs` for the rpm, `libssl3` or `libssl3t64` for the deb) instead of installing a copy of their own. On a host in FIPS mode, asbench's TLS goes through the operating system's FIPS 140-3 validated provider, which allows only FIPS-approved protocols and cipher suites. FIPS mode is a Linux feature: the macOS packages build OpenSSL in.
+
+* **Logins.** Log in with PKI (`--auth PKI`, with `--tls-certfile` and `--tls-keyfile`), which runs no cryptography outside OpenSSL. A server in FIPS mode refuses password logins (`--user` and `--password`). LDAP logins (`--auth EXTERNAL`) work, but the C client also computes a bcrypt hash of the password in its own code, outside OpenSSL, and sends it along with the clear password.
+* **Encrypted client keys.** A private key encrypted in the traditional PEM format, with `Proc-Type: 4,ENCRYPTED` in its header, can't be loaded in FIPS mode, because that format derives its key with MD5: asbench reports `unsupported`. Convert it to PKCS#8 first, for example with `openssl pkcs8 -topk8 -v2 aes-256-cbc -in key.pem -out key-pkcs8.pem`. Unencrypted keys and PKCS#8 keys load in FIPS mode.
+* **Record digests.** The C client computes each record's digest, a RIPEMD-160 hash of its set name and key, in its own code. The digest addresses the record in the cluster; it doesn't protect any data.
+* **Docker image.** The `aerospike/aerospike-asbench` image is built on `ubuntu:24.04`, which has no OpenSSL FIPS provider, so it isn't for FIPS mode: its TLS connections fail when OpenSSL is in FIPS mode. On a host in FIPS mode, install the rpm or deb instead.
 
 ## Limitations
 
