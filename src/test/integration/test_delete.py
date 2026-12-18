@@ -125,3 +125,36 @@ def test_linear_delete_overrun_warning(args, extra):
 	assert([int(n) if n else None for n in DELETE_OVERRUN.findall(out)] ==
 			([extra] if extra else [])), out
 	assert(len(lib.scan_records()) == 100 - int(args[1]) - extra)
+
+
+# TOOLS-4773: a delete of a record that doesn't exist is a write miss, not an
+# error, sync or async, and -d doesn't log it. Nothing was written, so every
+# delete misses.
+@pytest.mark.parametrize("mode", [[], ["--async"]], ids=["sync", "async"])
+def test_deletes_of_missing_records_are_misses(mode):
+	rc, out = lib.run_benchmark_output(["--workload", "RUD,0,0", "--duration",
+			"2", "--start-key", "0", "--keys", "100", "--throughput", "200",
+			"-d"] + mode)
+
+	assert(rc == 0), out
+	writes = lib.write_totals(out)
+	assert(writes.misses > 0), out
+	assert(writes.errors == 0), out
+	assert(writes.hits == 0), out
+	assert("Write error" not in out and "Delete error" not in out), out
+
+# A linear delete over keys half of which exist misses the ones that don't,
+# here the first half. (An async linear stage's last statistics line can leave
+# out its last commands, so the test counts no exact hits.)
+@pytest.mark.parametrize("mode", [[], ["--async"]], ids=["sync", "async"])
+def test_linear_delete_misses_missing_records(mode):
+	lib.run_benchmark(["--workload", "I", "--start-key", "50", "--keys", "50"])
+	rc, out = lib.run_benchmark_output(["--workload", "DB", "--start-key", "0",
+			"--keys", "100", "-z", "1", "-d"] + mode, do_reset=False)
+
+	assert(rc == 0), out
+	writes = lib.write_totals(out)
+	assert(writes.misses > 0), out
+	assert(writes.errors == 0), out
+	assert("Write error" not in out and "Delete error" not in out), out
+	assert(len(lib.scan_records()) == 0)
