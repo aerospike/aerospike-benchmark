@@ -80,12 +80,11 @@ def node(certs, protocols):
 	port = lib._pick_base_port()
 	tls_port = port + 1
 	name = "asbench-tls-%d" % port
-	work = tempfile.mkdtemp(prefix=name + "-")
+	work = lib.mount_dir(name)
 	container = None
 	client = None
 
 	try:
-		os.chmod(work, 0o755)
 		for file in ["server.pem", "server-key.pem"]:
 			shutil.copy(os.path.join(certs.dir, file), work)
 			os.chmod(os.path.join(work, file), 0o644)

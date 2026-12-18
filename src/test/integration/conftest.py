@@ -6,7 +6,6 @@ import socket
 import ssl
 import struct
 import subprocess
-import tempfile
 import time
 import types
 import uuid
@@ -105,8 +104,7 @@ def assert_no_secret(out):
 
 @pytest.fixture(scope="session")
 def files():
-	dir = tempfile.mkdtemp(prefix="asbench-sa-")
-	os.chmod(dir, 0o755)
+	dir = lib.mount_dir("asbench-sa")
 	key = os.path.join(dir, "key.pem")
 	make_key(key, SECRET)
 	parsed_looking_key = os.path.join(dir, "key-parsed-looking.pem")

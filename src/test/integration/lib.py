@@ -15,6 +15,7 @@ import uuid
 import string
 import subprocess
 import sys
+import tempfile
 import threading
 import types
 import aerospike
@@ -200,6 +201,18 @@ def init_state_dirs():
 		udf = absolute_path(os.path.join(WORK_DIRECTORY, walker))
 		os.mkdir(udf, 0o755)
 
+def mount_dir(prefix):
+	"""
+	A new directory for a test container to bind-mount. It goes beside the
+	servers' work directory, not in the system temp directory, so the container
+	engine sees it wherever it sees theirs: a Podman machine shares only some
+	host paths, and tests run in a container have a /tmp of their own. The
+	work- prefix keeps it out of git if a run dies before removing it.
+	"""
+	path = tempfile.mkdtemp(prefix="work-%s-" % prefix, dir=absolute_path("."))
+	os.chmod(path, 0o755)
+	return path
+
 def temporary_path(extension):
 	global FILE_COUNT
 	"""
@@ -332,6 +345,22 @@ def _check_container_running(container):
 			container.status, logs))
 
 
+def _container_ip(container):
+	"""
+	The container's address on the network it started on, which Docker calls
+	bridge and Podman calls podman.
+	"""
+	networks = container.attrs["NetworkSettings"]["Networks"] or {}
+
+	if "bridge" in networks:
+		return networks["bridge"]["IPAddress"]
+
+	if not networks:
+		raise RuntimeError("test container %s is on no network" % container.name)
+
+	return next(iter(networks.values()))["IPAddress"]
+
+
 def _start_cluster():
 	global CLIENT
 	global NODES
@@ -368,7 +397,7 @@ def _start_cluster():
 			NODES[index-1] = container
 			_check_container_running(container)
 			if index == 1:
-				SERVER_IP = container.attrs["NetworkSettings"]["Networks"]["bridge"]["IPAddress"]
+				SERVER_IP = _container_ip(container)
 
 	print("Connecting client")
 	SERVER_IP = "127.0.0.1"
