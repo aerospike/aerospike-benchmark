@@ -1042,6 +1042,10 @@ void print_hdr_percentiles(struct hdr_histogram* h, const char* name,
 	total_cnt = hdr_total_count(h);
 	min = total_cnt == 0 ? 0 : hdr_min(h);
 	max = hdr_max(h);
+
+	// one line printed in pieces: hold the stream so that no other thread's
+	// output, such as a -d error, lands in the middle of it
+	flockfile(out_file);
 	fprintf(out_file, "hdr: %-5s %.24s %" PRIu64 ", %" PRIu64 ", %" PRId64
 			", %" PRId64,
 			name, utc_time_str(time(NULL)), elapsed_s, total_cnt, min, max);
@@ -1051,6 +1055,7 @@ void print_hdr_percentiles(struct hdr_histogram* h, const char* name,
 		fprintf(out_file, ", %" PRIu64, cnt);
 	}
 	fprintf(out_file, "\n");
+	funlockfile(out_file);
 }
 
 
