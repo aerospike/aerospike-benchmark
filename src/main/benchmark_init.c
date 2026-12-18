@@ -55,6 +55,9 @@ static const char* short_options = "vVh:p:U:P::n:s:b:K:k:o:Re:t:w:z:g:T:dLSC:N:B
 #define SA_DEFAULT_PORT "3005"
 #define SA_DEFAULT_TIMEOUT_MS 1000
 
+// The C client takes a max_error_rate/error_rate_window ratio from 1 to this.
+#define MAX_ERROR_RATIO 100
+
 // The C client's version string
 extern char *aerospike_client_version;
 
@@ -439,16 +442,16 @@ print_usage(const char* program)
 	printf("   Enables \"services-alternate\" instead of \"services\" when connecting to the server\n");
 	printf("\n");
 
-	printf("   --max-error-rate <number> # Default: 0\n");
+	printf("   --max-error-rate <number> # Default: 100\n");
 	printf("   Maximum number of errors allowed per node per error_rate_window before\n");
-	printf("   backoff algorithm returns AEROSPIKE_MAX_ERROR_RATE for database\n");
-	printf("   commands to that node. If max_error_rate is zero, there is no\n");
-	printf("   error limit.\n");
+	printf("   the client's circuit breaker returns AEROSPIKE_MAX_ERROR_RATE for\n");
+	printf("   database commands to that node.\n");
+	printf("   It must be from 1 to 100 times error_rate_window: the circuit breaker\n");
+	printf("   allows from 1 to 100 errors per tend iteration, and can't be turned off.\n");
 	printf("   The counted error types are any error that causes the connection to close\n");
 	printf("   (socket errors and client timeouts), server device overload and server\n");
 	printf("   timeouts.\n");
-	printf("   The application should backoff or reduce the transaction load until\n");
-	printf("   AEROSPIKE_MAX_ERROR_RATE stops being returned.\n");
+	printf("   asbench counts each command the circuit breaker refuses as an error.\n");
 	printf("\n");
 
 	printf("   --tender-interval <ms> # Default: 1000\n");
@@ -459,6 +462,7 @@ print_usage(const char* program)
 	printf("   The number of cluster tend iterations that defines the window for max_error_rate.\n");
 	printf("   One tend iteration is defined as tender_interval plus the time to tend all nodes.\n");
 	printf("   At the end of the window, the error count is reset to zero and backoff state is removed on all nodes.\n");
+	printf("   It must be at least 1.\n");
 	printf("\n");
 
 	printf("   --max-socket-idle <seconds> # Default: 55\n");
@@ -1199,21 +1203,25 @@ print_args(args_t* args)
 LOCAL_HELPER int
 validate_args(args_t* args)
 {
-	if (args->max_error_rate < 0) {
-		printf("Invalid max error rate: %d  Valid values: [>= 0]\n",
-				args->max_error_rate);
+	// The C client resets a max_error_rate/error_rate_window ratio outside
+	// 1..100 to 100/1 with a warning, so asbench would run with a circuit
+	// breaker other than the one it printed. error_rate_window is at least 1.
+	long long min_error_rate = args->error_rate_window;
+	long long max_error_rate = (long long) args->error_rate_window *
+		MAX_ERROR_RATIO;
+
+	if (args->max_error_rate < min_error_rate ||
+			args->max_error_rate > max_error_rate) {
+		fprintf(stderr, "--max-error-rate: %d is not between %lld and %lld "
+				"(1 to %d times --error-rate-window %d)\n",
+				args->max_error_rate, min_error_rate, max_error_rate,
+				MAX_ERROR_RATIO, args->error_rate_window);
 		return 1;
 	}
 
 	if (args->tender_interval < 0) {
 		printf("Invalid tender interval: %d  Valid values: [>= 0]\n",
 				args->tender_interval);
-		return 1;
-	}
-
-	if (args->error_rate_window < 0) {
-		printf("Invalid error rate window: %d  Valid values: [>= 0]\n",
-				args->error_rate_window);
 		return 1;
 	}
 
@@ -1439,7 +1447,7 @@ prompt_password(args_t* args)
 }
 
 static bool
-sa_parse_number(const char* str, long max, long* val)
+parse_number(const char* str, long max, long* val)
 {
 	if (str[0] < '0' || str[0] > '9') {
 		return false;
@@ -1462,7 +1470,7 @@ sa_parse_timeout(const char* str, int* timeout_ms)
 {
 	long val;
 
-	if (!sa_parse_number(str, INT_MAX, &val) || val == 0) {
+	if (!parse_number(str, INT_MAX, &val) || val == 0) {
 		return false;
 	}
 
@@ -1475,7 +1483,7 @@ sa_parse_port(const char* str, char** port)
 {
 	long val;
 
-	if (!sa_parse_number(str, 65535, &val) || val == 0) {
+	if (!parse_number(str, 65535, &val) || val == 0) {
 		return false;
 	}
 
@@ -1663,17 +1671,32 @@ set_args(int argc, char * const* argv, args_t* args)
 				args->use_services_alternate = true;
 				break;
 
-			case BENCH_OPT_MAX_ERROR_RATE:
-				args->max_error_rate = atoi(optarg);
+			case BENCH_OPT_MAX_ERROR_RATE: {
+				long val;
+				// 0 is parsed so that validate_args() can say why it's refused.
+				if (!parse_number(optarg, INT_MAX, &val)) {
+					fprintf(stderr, "--max-error-rate: invalid value \"%s\", "
+							"expected an integer from 1 to %d\n", optarg, INT_MAX);
+					return 1;
+				}
+				args->max_error_rate = (int) val;
 				break;
+			}
 
 			case BENCH_OPT_TENDER_INTERVAL:
 				args->tender_interval = atoi(optarg);
 				break;
 
-			case BENCH_OPT_ERROR_RATE_WINDOW:
-				args->error_rate_window = atoi(optarg);
+			case BENCH_OPT_ERROR_RATE_WINDOW: {
+				long val;
+				if (!parse_number(optarg, INT_MAX, &val) || val == 0) {
+					fprintf(stderr, "--error-rate-window: invalid value \"%s\", "
+							"expected an integer from 1 to %d\n", optarg, INT_MAX);
+					return 1;
+				}
+				args->error_rate_window = (int) val;
 				break;
+			}
 
 			case BENCH_OPT_MAX_SOCKET_IDLE:
 				args->max_socket_idle = atoi(optarg);
@@ -2406,7 +2429,7 @@ _load_defaults(args_t* args)
 	args->user = 0;
 	args->password[0] = 0;
 	args->use_services_alternate = false;
-	args->max_error_rate = 0;
+	args->max_error_rate = 100;
 	args->tender_interval = 1000;
 	args->error_rate_window = 1;
 	args->max_socket_idle = 55;
