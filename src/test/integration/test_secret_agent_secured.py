@@ -3,7 +3,6 @@ import re
 import shutil
 import string
 import subprocess
-import tempfile
 import time
 import types
 import uuid
@@ -86,12 +85,11 @@ def server():
 	key = feature_key()
 	port = lib._pick_base_port()
 	name = "asbench-sa-sec-%d" % port
-	work = tempfile.mkdtemp(prefix=name + "-")
+	work = lib.mount_dir(name)
 	container = None
 	client = None
 
 	try:
-		os.chmod(work, 0o755)
 		with open(lib.absolute_path("aerospike_secured.conf")) as f:
 			write(os.path.join(work, "aerospike.conf"),
 					string.Template(f.read()).substitute(service_port=port,

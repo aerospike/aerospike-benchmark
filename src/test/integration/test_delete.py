@@ -1,4 +1,10 @@
 
+import os
+import re
+import tempfile
+
+import pytest
+
 import lib
 
 def test_linear_delete():
@@ -73,3 +79,101 @@ def test_linear_delete_subset_async_batch():
 	lib.check_recs_exist_in_range(800, 1000)
 	assert(len(lib.scan_records()) == 500)
 
+
+
+# TOOLS-4720: a RUD workload with no write share still deletes, and a delete
+# records write latency. The write histograms didn't exist, so asbench crashed
+# with --latency or --output-file (exit 139).
+@pytest.mark.parametrize("latency", ["--latency", "--output-file"])
+@pytest.mark.parametrize("mode", [[], ["--async"]], ids=["sync", "async"])
+def test_random_deletes_without_writes(latency, mode):
+	lib.run_benchmark(["--workload", "I", "--start-key", "0", "--keys", "1000"])
+	lib.check_for_range(0, 1000)
+
+	with tempfile.TemporaryDirectory() as tmp:
+		args = [latency] if latency == "--latency" else \
+				[latency, os.path.join(tmp, "latency.txt")]
+		rc, out = lib.run_benchmark_output(["--workload", "RUD,10,0",
+				"--start-key", "0", "--keys", "1000", "--duration", "2"] + args +
+				mode, do_reset=False)
+
+	assert(rc == 0), out
+	# the deletes are counted as writes
+	assert("write(tps=" in out), out
+	assert(len(lib.scan_records()) < 1000), out
+
+
+# TOOLS-4613: as for inserts, only the last thread's last batch of deletes can
+# go past --keys, and the warning comes only when it does.
+DELETE_OVERRUN = re.compile(r" WARN .*?(?:(\d+) )?more than --keys records "
+		r"will be deleted")
+
+@pytest.mark.parametrize("args, extra", [
+		(["--keys", "50"], 0),
+		(["--keys", "20", "--batch-delete-size", "2"], 0),
+		(["--keys", "20", "--batch-delete-size", "10"], 8),
+		(["--keys", "25", "--batch-delete-size", "10", "--async"], 5)],
+		ids=["single", "batch_whole_shares", "batch_overrun",
+		"async_batch_overrun"])
+def test_linear_delete_overrun_warning(args, extra):
+	lib.run_benchmark(["--workload", "I", "--start-key", "0", "--keys", "100"])
+	rc, out = lib.run_benchmark_output(["--workload", "DB", "--start-key", "0"] +
+			args, do_reset=False)
+
+	assert(rc == 0), out
+	# one warning per line, with the count, or none at all
+	assert([int(n) if n else None for n in DELETE_OVERRUN.findall(out)] ==
+			([extra] if extra else [])), out
+	assert(len(lib.scan_records()) == 100 - int(args[1]) - extra)
+
+
+# TOOLS-4773: a delete of a record that doesn't exist is a write miss, not an
+# error, sync or async, and -d doesn't log it. Nothing was written, so every
+# delete misses.
+@pytest.mark.parametrize("mode", [[], ["--async"]], ids=["sync", "async"])
+def test_deletes_of_missing_records_are_misses(mode):
+	rc, out = lib.run_benchmark_output(["--workload", "RUD,0,0", "--duration",
+			"2", "--start-key", "0", "--keys", "100", "--throughput", "200",
+			"-d"] + mode)
+
+	assert(rc == 0), out
+	writes = lib.write_totals(out)
+	assert(writes.misses > 0), out
+	assert(writes.errors == 0), out
+	assert(writes.hits == 0), out
+	assert("Write error" not in out and "Delete error" not in out), out
+
+# A linear delete over keys half of which exist misses the ones that don't,
+# here the first half.
+@pytest.mark.parametrize("mode", [[], ["--async"]], ids=["sync", "async"])
+def test_linear_delete_misses_missing_records(mode):
+	lib.run_benchmark(["--workload", "I", "--start-key", "50", "--keys", "50"])
+	rc, out = lib.run_benchmark_output(["--workload", "DB", "--start-key", "0",
+			"--keys", "100", "-z", "1", "-d"] + mode, do_reset=False)
+
+	assert(rc == 0), out
+	writes = lib.write_totals(out)
+	assert(writes.hits == 50), out
+	assert(writes.misses == 50), out
+	assert(writes.errors == 0), out
+	assert("Write error" not in out and "Delete error" not in out), out
+	assert(len(lib.scan_records()) == 0)
+
+# TOOLS-4774: a linear delete stage's statistics lines count every delete it
+# made, async too: the stage ends once its commands in flight have completed.
+# A batch counts once.
+@pytest.mark.parametrize("mode, commands", [
+		([], 1000),
+		(["--async"], 1000),
+		(["--async", "--batch-delete-size", "10"], 100)],
+		ids=["sync", "async", "async_batch"])
+def test_linear_delete_reports_every_delete(mode, commands):
+	lib.run_benchmark(["--workload", "I", "--start-key", "0", "--keys", "1000"])
+	rc, out = lib.run_benchmark_output(["--workload", "DB", "--start-key", "0",
+			"--keys", "1000", "-z", "1"] + mode, do_reset=False)
+
+	assert(rc == 0), out
+	writes = lib.write_totals(out)
+	assert(writes.hits == commands), out
+	assert(writes.misses == 0 and writes.errors == 0), out
+	assert(len(lib.scan_records()) == 0)

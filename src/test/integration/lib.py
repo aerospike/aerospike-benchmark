@@ -15,7 +15,9 @@ import uuid
 import string
 import subprocess
 import sys
+import tempfile
 import threading
+import types
 import aerospike
 import docker
 import atexit
@@ -199,6 +201,18 @@ def init_state_dirs():
 		udf = absolute_path(os.path.join(WORK_DIRECTORY, walker))
 		os.mkdir(udf, 0o755)
 
+def mount_dir(prefix):
+	"""
+	A new directory for a test container to bind-mount. It goes beside the
+	servers' work directory, not in the system temp directory, so the container
+	engine sees it wherever it sees theirs: a Podman machine shares only some
+	host paths, and tests run in a container have a /tmp of their own. The
+	work- prefix keeps it out of git if a run dies before removing it.
+	"""
+	path = tempfile.mkdtemp(prefix="work-%s-" % prefix, dir=absolute_path("."))
+	os.chmod(path, 0o755)
+	return path
+
 def temporary_path(extension):
 	global FILE_COUNT
 	"""
@@ -331,6 +345,22 @@ def _check_container_running(container):
 			container.status, logs))
 
 
+def _container_ip(container):
+	"""
+	The container's address on the network it started on, which Docker calls
+	bridge and Podman calls podman.
+	"""
+	networks = container.attrs["NetworkSettings"]["Networks"] or {}
+
+	if "bridge" in networks:
+		return networks["bridge"]["IPAddress"]
+
+	if not networks:
+		raise RuntimeError("test container %s is on no network" % container.name)
+
+	return next(iter(networks.values()))["IPAddress"]
+
+
 def _start_cluster():
 	global CLIENT
 	global NODES
@@ -367,7 +397,7 @@ def _start_cluster():
 			NODES[index-1] = container
 			_check_container_running(container)
 			if index == 1:
-				SERVER_IP = container.attrs["NetworkSettings"]["Networks"]["bridge"]["IPAddress"]
+				SERVER_IP = _container_ip(container)
 
 	print("Connecting client")
 	SERVER_IP = "127.0.0.1"
@@ -933,6 +963,37 @@ def run_benchmark_output(args, ip=None, port=PORT, do_reset=True):
 			stderr=subprocess.STDOUT, text=True)
 	print(proc.stdout)
 	return proc.returncode, proc.stdout
+
+def _stats(kind):
+	return re.compile(r"\b" + kind + r"\(tps=\d+ \(hit=(\d+) miss=(\d+)\) "
+			r"timeouts=(\d+) errors=(\d+)\)")
+
+READ_STATS = _stats("read")
+WRITE_STATS = _stats("write")
+
+
+def _totals(stats, out):
+	totals = [0, 0, 0, 0]
+	for match in stats.finditer(out):
+		totals = [t + int(n) for t, n in zip(totals, match.groups())]
+	return types.SimpleNamespace(hits=totals[0], misses=totals[1],
+			timeouts=totals[2], errors=totals[3])
+
+
+def read_totals(out):
+	"""
+	The read hits, misses, timeouts and errors that asbench's periodic stats
+	lines in out add up to.
+	"""
+	return _totals(READ_STATS, out)
+
+
+def write_totals(out):
+	"""
+	The same for writes, which include deletes.
+	"""
+	return _totals(WRITE_STATS, out)
+
 
 def create_index(kind, bin_name, index_name, index_type=None):
 	if index_type is None:

@@ -84,6 +84,7 @@ run_benchmark(args_t* args)
 	atomic_init(&data.read_timeout_count, 0);
 	atomic_init(&data.read_error_count, 0);
 	atomic_init(&data.write_count, 0);
+	atomic_init(&data.write_miss_count, 0);
 	atomic_init(&data.write_timeout_count, 0);
 	atomic_init(&data.write_error_count, 0);
 	atomic_init(&data.udf_count, 0);
@@ -197,12 +198,16 @@ as_client_log_cb(as_log_level level, const char* func, const char* file,
 LOCAL_HELPER int
 connect_to_server(args_t* args, aerospike* client)
 {
+	// closed here when connecting fails; after a connect, benchmark() closes them
+	bool loops = false;
+
 	if (stages_contain_async(&args->stages)) {
 #if AS_EVENT_LIB_DEFINED
 		if (! as_event_create_loops(args->event_loop_capacity)) {
 			blog_error("Failed to create asynchronous event loops\n");
 			return 2;
 		}
+		loops = true;
 #else
 		blog_error("Must 'make EVENT_LIB=<libname>' to use asynchronous functions.\n");
 		return 2;
@@ -214,6 +219,10 @@ connect_to_server(args_t* args, aerospike* client)
 
 	if (!as_config_add_hosts(&cfg, args->hosts, args->port)) {
 		blog_error("Invalid host(s) %s\n", args->hosts);
+
+		if (loops) {
+			as_event_close_loops();
+		}
 		return 3;
 	}
 
@@ -256,12 +265,26 @@ connect_to_server(args_t* args, aerospike* client)
 	cfg.auth_mode = args->auth_mode;
 
 	aerospike_init(client, &cfg);
-	
+
+	// the client has its own copy of the password now
+	password_wipe(cfg.password, sizeof(cfg.password));
+	password_wipe(args->password, sizeof(args->password));
+
 	as_error err;
 	
 	if (aerospike_connect(client, &err) != AEROSPIKE_OK) {
 		blog_error("%s\n", err.message);
+
+		// From C client 8.0.0, async clients need aerospike_close() even after
+		// a failed connect: aerospike_destroy() does nothing in async mode, and
+		// close releases what the client set up. Sync clients are unaffected.
+		as_error close_err;
+		aerospike_close(client, &close_err);
 		aerospike_destroy(client);
+
+		if (loops) {
+			as_event_close_loops();
+		}
 		return 1;
 	}
 	return 0;
@@ -271,7 +294,7 @@ LOCAL_HELPER bool
 is_single_bin(aerospike* client, const char* namespace)
 {
 	char filter[256];
-	sprintf(filter, "namespace/%s", namespace);
+	snprintf(filter, sizeof(filter), "namespace/%s", namespace);
 	
 	char* res = 0;
 	as_error err;
@@ -403,6 +426,13 @@ init_tdata(const args_t* args, cdata_t* cdata, thr_coord_t* coord,
 	p->remove.replica = args->replica;
 	p->remove.commit_level = args->write_commit_level;
 	p->remove.durable_delete = args->durable_deletes;
+
+	// each record of a batch write, and of a batch delete, which is a batch
+	// write of nil bins, takes these from batch_write; its TTL travels in its
+	// operations
+	p->batch_write.key = args->key;
+	p->batch_write.commit_level = args->write_commit_level;
+	p->batch_write.durable_delete = args->durable_deletes;
 
 	p->batch.base.socket_timeout = args->read_socket_timeout;
 	p->batch.base.total_timeout = args->read_total_timeout;

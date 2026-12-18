@@ -6,6 +6,7 @@
 #include <coordinator.h>
 
 #include <errno.h>
+#include <inttypes.h>
 
 #include <common.h>
 #include <transaction.h>
@@ -25,6 +26,8 @@ LOCAL_HELPER void _release_threads(thr_coord_t* coord,
 		tdata_t** tdatas, uint32_t n_threads);
 LOCAL_HELPER void _finish_req_duration(thr_coord_t* coord);
 LOCAL_HELPER void clear_cdata_counts(cdata_t* cdata);
+LOCAL_HELPER uint64_t _keys_past_range(uint64_t n_keys, uint32_t batch_size,
+		uint32_t n_threads, bool async);
 
 
 //==========================================================
@@ -137,46 +140,28 @@ coordinator_worker(void* udata)
 		fprint_stage(stdout, &cdata->stages, stage_idx);
 
 		if (stage->workload.type == WORKLOAD_TYPE_I) {
-			uint64_t nkeys = stage->key_end - stage->key_start;
+			uint64_t extra = _keys_past_range(stage->key_end - stage->key_start,
+					stage->batch_write_size, worker_threads, stage->async);
 
-			if (stage->async) {
-				if (nkeys % stage->batch_write_size != 0) {
-					blog_warn("--keys is not divisible by --batch-write-size so more than "
-								"--keys records will be written\n");
-				}
-			}
-			else { // TODO when async is multithreaded change this
-				if (stage->batch_write_size * worker_threads > nkeys) {
-					blog_warn("--batch-write-size * --threads is greater than --keys so "
-								"more than --keys records will be written\n");
-				}
-
-				if (nkeys % (stage->batch_write_size * worker_threads) != 0) {
-					blog_warn("--keys is not divisible by (--batch-write-size * --threads) so more than "
-								"--keys records will be written\n");
-				}
+			if (extra != 0) {
+				blog_warn("%s, so %" PRIu64 " more than --keys records will be "
+						"written\n", stage->async ?
+						"--keys is not divisible by --batch-write-size" :
+						"--keys doesn't split into whole batches of "
+						"--batch-write-size per thread", extra);
 			}
 		}
 
 		if (stage->workload.type == WORKLOAD_TYPE_D) {
-			uint64_t nkeys = stage->key_end - stage->key_start;
+			uint64_t extra = _keys_past_range(stage->key_end - stage->key_start,
+					stage->batch_delete_size, worker_threads, stage->async);
 
-			if (stage->async) {
-				if (nkeys % stage->batch_delete_size != 0) {
-					blog_warn("--keys is not divisible by --batch-delete-size so more than "
-								"--keys records will be deleted\n");
-				}
-			}
-			else { // TODO when async is multithreaded change this
-				if (stage->batch_delete_size * worker_threads > nkeys) {
-					blog_warn("--batch-delete-size * --threads is greater than --keys so more than "
-								"--keys records will be deleted\n");
-				}
-
-				if (nkeys % (stage->batch_delete_size * worker_threads) != 0) {
-					blog_warn("--keys is not divisible by (--batch-delete-size * --threads) so more than "
-								"--keys records will be deleted\n");
-				}
+			if (extra != 0) {
+				blog_warn("%s, so %" PRIu64 " more than --keys records will be "
+						"deleted\n", stage->async ?
+						"--keys is not divisible by --batch-delete-size" :
+						"--keys doesn't split into whole batches of "
+						"--batch-delete-size per thread", extra);
 			}
 		}
 
@@ -334,6 +319,7 @@ LOCAL_HELPER void
 clear_cdata_counts(cdata_t* cdata)
 {
 	cdata->write_count = 0;
+	cdata->write_miss_count = 0;
 	cdata->write_timeout_count = 0;
 	cdata->write_error_count = 0;
 	cdata->read_hit_count = 0;
@@ -345,3 +331,28 @@ clear_cdata_counts(cdata_t* cdata)
 	cdata->udf_error_count = 0;
 }
 
+
+/*
+ * The number of keys past the end of its key range that a linear I or D stage
+ * writes or deletes. Sync, each worker thread takes an even share of the range,
+ * as _calculate_subrange() in transaction.c divides it, and works through its
+ * share in whole batches. A share that isn't a multiple of the batch size runs
+ * over into the next thread's share, which adds no records, except for the
+ * last thread's, which runs past the range. Async, one thread works through
+ * the whole range.
+ */
+LOCAL_HELPER uint64_t
+_keys_past_range(uint64_t n_keys, uint32_t batch_size, uint32_t n_threads,
+		bool async)
+{
+	if (batch_size <= 1 || n_keys == 0) {
+		return 0;
+	}
+
+	// the last thread's share, as _calculate_subrange() computes it
+	uint64_t share = (async || n_threads <= 1) ? n_keys :
+			n_keys - (n_keys * (n_threads - 1)) / n_threads;
+	uint64_t rem = share % batch_size;
+
+	return rem == 0 ? 0 : batch_size - rem;
+}

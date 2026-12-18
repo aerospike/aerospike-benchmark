@@ -53,10 +53,20 @@ else
 endif
 endif
 
+# Hardening. Not every distro's compiler turns these on by itself: Ubuntu's
+# adds most of them, EL's, Amazon Linux's and Debian's few or none. The
+# libraries built from modules/ get them too, since they parse what the server
+# and the workload file send. build_package.sh checks the packaged binary.
+HARDEN_CFLAGS = -fstack-protector-strong -D_FORTIFY_SOURCE=2
+# for the libraries whose own builds set no optimization, which
+# _FORTIFY_SOURCE needs
+DEP_CFLAGS = -O2 $(HARDEN_CFLAGS)
+
 CFLAGS = -std=gnu11 -Wall -fPIC -O3 -MMD -MP
 CFLAGS += -fno-common -fno-strict-aliasing
 CFLAGS += -D_FILE_OFFSET_BITS=64 -D_REENTRANT -D_GNU_SOURCE
 CFLAGS += -DTOOL_VERSION=\"$(VERSION)\"
+CFLAGS += $(HARDEN_CFLAGS)
 
 DIR_LIBYAML ?= $(ROOT)/modules/libyaml
 DIR_LIBYAML_BUILD := $(DIR_LIBYAML)/build
@@ -151,6 +161,9 @@ LDFLAGS += -lpthread
 
 ifeq ($(OS),Linux)
   LDFLAGS += -lrt -ldl
+  # position independent, relocations resolved and made read-only at startup,
+  # and a stack that can't be executed
+  LDFLAGS += -pie -Wl,-z,relro,-z,now -Wl,-z,noexecstack
 else ifeq ($(OS),FreeBSD)
   LDFLAGS += -lrt
 endif
@@ -186,7 +199,9 @@ _OBJECTS = $(patsubst src/main/%.c,%.o,$(_SRC))
 
 _HDR_OBJECTS = hdr_histogram.o hdr_histogram_log.o hdr_encoding.o hdr_time.o
 
-_TEST_SRC = $(shell find src/test -type f -name '*.c')
+# the unit tests: other C under src/test, such as the FIPS test's probe, is
+# built elsewhere
+_TEST_SRC = $(shell find src/test/unit -type f -name '*.c')
 _TEST_OBJECTS = $(patsubst src/test/%.c,%.o,$(_TEST_SRC))
 
 MAIN_OBJECT = $(addprefix target/obj/,$(_MAIN_OBJECT))
@@ -300,20 +315,28 @@ target/lib/libyaml.a: $(DIR_LIBYAML_BUILD)/libyaml.a | target/lib
 target/lib/libcyaml.a: $(DIR_LIBCYAML_BUILD)/libcyaml.a | target/lib
 	cp $< $@
 
+# On macOS the C client looks for OpenSSL's headers only under Homebrew's
+# unversioned openssl, which a host with just openssl@3 doesn't have, so it gets
+# the headers of the OpenSSL asbench links.
+C_CLIENT_CFLAGS = $(HARDEN_CFLAGS) $(if $(OPENSSL_INCLUDE),-I$(OPENSSL_INCLUDE))
+
 $(C_CLIENT_LIB):
-	$(MAKE) -C $(DIR_C_CLIENT)
+	$(MAKE) -C $(DIR_C_CLIENT) EXT_CFLAGS="$(C_CLIENT_CFLAGS)"
 
 $(DIR_JANSSON_BUILD):
 	mkdir $@
 
 $(JANSSON_LIB): | $(DIR_JANSSON_BUILD)
-	cd $(DIR_JANSSON_BUILD) && $(CMAKE) $(DIR_JANSSON) -DJANSSON_BUILD_SHARED_LIBS=OFF -DJANSSON_BUILD_DOCS=OFF -DJANSSON_EXAMPLES=OFF -DJANSSON_WITHOUT_TESTS=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+	cd $(DIR_JANSSON_BUILD) && $(CMAKE) $(DIR_JANSSON) -DJANSSON_BUILD_SHARED_LIBS=OFF -DJANSSON_BUILD_DOCS=OFF -DJANSSON_EXAMPLES=OFF -DJANSSON_WITHOUT_TESTS=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+		-DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_C_FLAGS="$(DEP_CFLAGS)"
 	$(MAKE) -C $(DIR_JANSSON_BUILD) jansson
 
-# Static library only; its Makefile ignores our CFLAGS, so the include paths go in INC_PATH.
+# Static library only; its Makefile ignores our CFLAGS, so the include paths go
+# in INC_PATH, and its own flags are repeated with the hardening ones.
 $(SECRET_CLIENT_LIB): | $(JANSSON_LIB)
 	$(MAKE) -C $(DIR_SECRET_CLIENT) target/$(PLATFORM)/lib/libsecret-agent-client-c.a \
-		INC_PATH="src/include $(DIR_JANSSON_BUILD)/include $(OPENSSL_INCLUDE)"
+		INC_PATH="src/include $(DIR_JANSSON_BUILD)/include $(OPENSSL_INCLUDE)" \
+		CFLAGS="-fPIC -g $(DEP_CFLAGS)"
 
 target/asbench: $(MAIN_OBJECT) $(OBJECTS) $(HDR_OBJECTS) target/lib/libcyaml.a target/lib/libyaml.a $(C_CLIENT_LIB) $(SECRET_CLIENT_LIB) $(JANSSON_LIB) | target
 	$(CC) -o $@ $(MAIN_OBJECT) $(OBJECTS) $(HDR_OBJECTS) target/lib/libcyaml.a target/lib/libyaml.a $(C_CLIENT_LIB) $(SECRET_CLIENT_LIB) $(JANSSON_LIB) $(BUILD_LDFLAGS)
@@ -326,11 +349,13 @@ $(DIR_LIBYAML_BUILD):
 	mkdir $@
 
 $(DIR_LIBYAML_BUILD)/libyaml.a: | $(DIR_LIBYAML_BUILD)
-	cd $(DIR_LIBYAML_BUILD) && $(CMAKE) $(DIR_LIBYAML) -DBUILD_TESTING=OFF -DBUILD_SHARED_LIBS=OFF -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+	cd $(DIR_LIBYAML_BUILD) && $(CMAKE) $(DIR_LIBYAML) -DBUILD_TESTING=OFF -DBUILD_SHARED_LIBS=OFF -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+		-DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_C_FLAGS="$(DEP_CFLAGS)"
 	$(MAKE) -C $(DIR_LIBYAML_BUILD)
 
+# CFLAGS from the environment, which its Makefile adds to rather than replaces
 $(DIR_LIBCYAML_BUILD)/libcyaml.a:
-	$(MAKE) -C $(DIR_LIBCYAML) $(DIR_LIBCYAML_BUILD_REL)/libcyaml.a LIBYAML_CFLAGS="-I$(DIR_LIBYAML)/include" VERSION_DEVEL=0
+	CFLAGS="-fPIC $(HARDEN_CFLAGS)" $(MAKE) -C $(DIR_LIBCYAML) $(DIR_LIBCYAML_BUILD_REL)/libcyaml.a LIBYAML_CFLAGS="-I$(DIR_LIBYAML)/include" VERSION_DEVEL=0
 
 .PHONY: run
 run: build
@@ -407,6 +432,10 @@ test_target/asbench: $(TEST_MAIN_OBJECT) $(TEST_BENCH_OBJECTS) $(TEST_HDR_OBJECT
 .PHONY: integration
 integration: check-python3 test_target/asbench
 	@PYTHON3="$(PYTHON3)" ./integration_tests.sh $(DIR_ENV)
+
+.PHONY: fips
+fips: check-python3
+	@PYTHON3="$(PYTHON3)" ./integration_tests.sh $(DIR_ENV) src/test/fips
 
 # Summary requires the lcov tool to be installed
 .PHONY: coverage-unit

@@ -1,4 +1,8 @@
 
+import re
+
+import pytest
+
 import lib
 
 udf_module = """
@@ -28,6 +32,10 @@ function read_object(rec, obj)
 		rec["bin_2"] = write_value + 256
 	end
 	aerospike:update(rec)
+end
+
+function hello_world(rec)
+	return "Hello World!"
 end
 
 """
@@ -262,3 +270,29 @@ def test_const_fixed_map_async():
 			do_reset=False)
 	lib.check_for_range(0, 100, check_bin)
 
+
+UDF_STATS = re.compile(r"\budf\(tps=\d+ \(hit=(\d+) miss=\d+\) timeouts=(\d+) "
+		r"errors=(\d+)\)")
+
+
+# TOOLS-4578: the client destroys an async UDF's return value after the
+# listener returns, and asbench destroyed it too, so an async UDF that returned
+# a value corrupted the heap and asbench aborted. The first case is the
+# ticket's command.
+@pytest.mark.parametrize("mode", [
+	["--batch-write-size", "5", "--batch-read-size", "25", "--async"],
+	["--async"],
+	["--batch-write-size", "5", "--batch-read-size", "25"],
+], ids=["async_batch", "async", "sync_batch"])
+def test_udf_returning_a_value(mode):
+	lib.upload_udf("test_module.lua", udf_module)
+	lib.run_benchmark(["--workload", "I", "--start-key", "0", "--keys", "100"])
+	rc, out = lib.run_benchmark_output(["--duration", "3", "--workload",
+			"RUF,20,45", "-upn", "test_module", "-ufn", "hello_world",
+			"--start-key", "0", "--keys", "100", "-z", "2"] + mode,
+			do_reset=False)
+
+	assert(rc == 0), out
+	stats = [tuple(int(n) for n in m) for m in UDF_STATS.findall(out)]
+	assert(sum(hits for hits, timeouts, errors in stats) > 0), out
+	assert(sum(errors for hits, timeouts, errors in stats) == 0), out

@@ -14,6 +14,10 @@
 # legacy aerospike-tools image used and the one aerospike-server.docker
 # publishes — apt installs the .deb and anything it (transitively) needs.
 #
+# Not for FIPS mode: stock ubuntu:24.04 has no OpenSSL FIPS provider, so
+# asbench's TLS fails when OpenSSL is in FIPS mode. On a FIPS host, install
+# the .rpm or .deb instead (README, "FIPS mode").
+#
 
 ARG ASBENCH_AMD64_URL=""
 ARG ASBENCH_AMD64_SHA256=""

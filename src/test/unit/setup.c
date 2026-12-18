@@ -136,6 +136,35 @@ START_TEST(test_init_tdata_read_touch_ttl_percent) {
 }
 END_TEST
 
+// TOOLS-4610: batch writes and batch deletes take --send-key, --commit-level
+// and --durable-delete from batch_write, as single writes take them from write
+START_TEST(test_init_tdata_batch_write) {
+	args_t a;
+	cdata_t c = { 0 };
+	_load_defaults(&a);
+
+	tdata_t* t = init_tdata(&a, &c, NULL, 0);
+	ck_assert_int_eq(t->policies.batch_write.key, t->policies.write.key);
+	ck_assert_int_eq(t->policies.batch_write.commit_level,
+			t->policies.write.commit_level);
+	ck_assert(t->policies.batch_write.durable_delete ==
+			t->policies.write.durable_delete);
+	cf_free(t);
+
+	a.key = AS_POLICY_KEY_SEND;
+	a.write_commit_level = AS_POLICY_COMMIT_LEVEL_MASTER;
+	a.durable_deletes = true;
+	t = init_tdata(&a, &c, NULL, 0);
+	ck_assert_int_eq(t->policies.batch_write.key, AS_POLICY_KEY_SEND);
+	ck_assert_int_eq(t->policies.batch_write.commit_level,
+			AS_POLICY_COMMIT_LEVEL_MASTER);
+	ck_assert(t->policies.batch_write.durable_delete);
+	cf_free(t);
+
+	_free_args(&a);
+}
+END_TEST
+
 Suite*
 setup_suite(void) {
 	Suite* s;
@@ -148,6 +177,7 @@ setup_suite(void) {
 	tcase_add_checked_fixture(tc_core, setup, teardown);
 	tcase_add_test(tc_core, test_setup);
 	tcase_add_test(tc_core, test_init_tdata_read_touch_ttl_percent);
+	tcase_add_test(tc_core, test_init_tdata_batch_write);
 	suite_add_tcase(s, tc_core);
 
 	return s;
