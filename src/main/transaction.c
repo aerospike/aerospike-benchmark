@@ -48,6 +48,9 @@ struct async_data_s {
 		delete_op,
 		udf_op
 	} op;
+
+	// whether the command in flight is a batch, which leaves key unset
+	bool batch;
 };
 
 
@@ -334,10 +337,10 @@ _write_record_sync(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord,
 		cdata->write_error_count++;
 
 		if (cdata->debug) {
-			blog_error("Write error: ns=%s set=%s key=%d bin=%s code=%d "
-					"message=%s",
-					cdata->namespace, cdata->set, key, cdata->bin_name, status,
-					err.message);
+			blog_error("Write error: ns=%s set=%s key=%" PRId64 " code=%d "
+					"message=%s\n",
+					cdata->namespace, cdata->set, key->value.integer.value,
+					status, err.message);
 		}
 	}
 	throttle(tdata, coord);
@@ -370,10 +373,9 @@ _batch_write_record_sync(tdata_t* tdata, cdata_t* cdata,
 		cdata->write_error_count++;
 
 		if (cdata->debug) {
-			blog_error("Batch write error: ns=%s set=%s bin=%s code=%d "
-					"message=%s",
-					cdata->namespace, cdata->set, cdata->bin_name, status,
-					err.message);
+			blog_error("Batch write error: ns=%s set=%s code=%d "
+					"message=%s\n",
+					cdata->namespace, cdata->set, status, err.message);
 		}
 	}
 
@@ -421,10 +423,10 @@ _read_record_sync(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord,
 		cdata->read_error_count++;
 
 		if (cdata->debug) {
-			blog_error("Read error: ns=%s set=%s key=%d bin=%s code=%d "
-					"message=%s",
+			blog_error("Read error: ns=%s set=%s key=%" PRId64 " code=%d "
+					"message=%s\n",
 					cdata->namespace, cdata->set, key->value.integer.value,
-					cdata->bin_name, status, err.message);
+					status, err.message);
 		}
 	}
 
@@ -459,10 +461,9 @@ _batch_read_record_sync(tdata_t* tdata, cdata_t* cdata,
 		cdata->read_error_count++;
 
 		if (cdata->debug) {
-			blog_error("Batch read error: ns=%s set=%s bin=%s code=%d "
-					"message=%s",
-					cdata->namespace, cdata->set, cdata->bin_name, status,
-					err.message);
+			blog_error("Batch read error: ns=%s set=%s code=%d "
+					"message=%s\n",
+					cdata->namespace, cdata->set, status, err.message);
 		}
 	}
 
@@ -512,10 +513,10 @@ _apply_udf_sync(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord,
 		cdata->udf_error_count++;
 
 		if (cdata->debug) {
-			blog_error("UDF error: ns=%s set=%s key=%d bin=%s code=%d "
-					"message=%s",
+			blog_error("UDF error: ns=%s set=%s key=%" PRId64 " code=%d "
+					"message=%s\n",
 					cdata->namespace, cdata->set, key->value.integer.value,
-					cdata->bin_name, status, err.message);
+					status, err.message);
 		}
 	}
 
@@ -539,6 +540,7 @@ _write_record_async(as_key* key, as_record* rec, struct async_data_s* adata,
 	as_status status;
 	as_error err;
 
+	adata->batch = false;
 	adata->start_time = cf_getus();
 	status = aerospike_key_put_async(&cdata->client, &err, &tdata->policies.write,
 			key, rec, _async_write_listener, adata, adata->ev_loop, NULL);
@@ -558,6 +560,7 @@ _batch_write_record_async(as_batch_records* keys, struct async_data_s* adata,
 	as_status status;
 	as_error err;
 
+	adata->batch = true;
 	adata->start_time = cf_getus();
 	status = aerospike_batch_write_async(&cdata->client, &err,
 			&tdata->policies.batch, keys, _async_batch_write_listener, adata,
@@ -578,6 +581,7 @@ _read_record_async(as_key* key, struct async_data_s* adata, tdata_t* tdata,
 	as_status status;
 	as_error err;
 
+	adata->batch = false;
 	if (stage->read_bins) {
 		adata->start_time = cf_getus();
 		status = aerospike_key_select_async(&cdata->client, &err,
@@ -606,6 +610,7 @@ _batch_read_record_async(as_batch_read_records* keys, struct async_data_s* adata
 	as_status status;
 	as_error err;
 
+	adata->batch = true;
 	adata->start_time = cf_getus();
 	status = aerospike_batch_read_async(&cdata->client, &err,
 			&tdata->policies.batch, keys, _async_batch_read_listener, adata,
@@ -636,6 +641,7 @@ _apply_udf_async(as_key* key, struct async_data_s* adata, tdata_t* tdata,
 		args = tdata->fixed_udf_fn_args;
 	}
 
+	adata->batch = false;
 	adata->start_time = cf_getus();
 	status = aerospike_key_apply_async(&cdata->client, &err, &tdata->policies.apply,
 			key, stage->udf_package_name, stage->udf_fn_name, args,
@@ -1330,6 +1336,10 @@ LOCAL_HELPER void
 random_delete_async(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord,
 		const stage_t* stage, struct async_data_s* adata)
 {
+	// counted as a write, as linear deletes are; set here for the batch branch
+	// too, which otherwise kept whatever op this adata ran last
+	adata->op = delete_op;
+
 	if (stage->batch_delete_size <= 1) {
 		as_record* rec;
 
@@ -1338,7 +1348,6 @@ random_delete_async(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord,
 
 		_gen_key(key_val, &adata->key, cdata);
 		rec = _gen_nil_record(tdata);
-		adata->op = write_op;
 
 		_write_record_async(&adata->key, rec, adata, tdata, cdata);
 
@@ -1417,11 +1426,26 @@ _async_listener(as_error* err, void* udata, as_event_loop* event_loop)
 					"Delete",
 					"UDF"
 				};
-				blog_error("%s error: ns=%s set=%s key=%d bin=%s code=%d "
-						   "message=%s",
-						   op_strs[adata->op], cdata->namespace, cdata->set,
-						   adata->key.value.integer.value, cdata->bin_name,
-						   err->code, err->message);
+				const static char* batch_op_strs[] = {
+					"read",
+					"write",
+					"delete",
+					"UDF"
+				};
+				if (adata->batch) {
+					// a batch has no one key, and adata->key isn't set for it
+					blog_error("Batch %s error: ns=%s set=%s code=%d "
+							"message=%s\n",
+							batch_op_strs[adata->op], cdata->namespace,
+							cdata->set, err->code, err->message);
+				}
+				else {
+					blog_error("%s error: ns=%s set=%s key=%" PRId64 " code=%d "
+							"message=%s\n",
+							op_strs[adata->op], cdata->namespace, cdata->set,
+							adata->key.value.integer.value, err->code,
+							err->message);
+				}
 			}
 		}
 
@@ -1949,7 +1973,7 @@ _cdt_op_sync(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord, as_key* key,
 
 		if (cdata->debug) {
 			blog_error("CDT %s error: ns=%s set=%s key=%" PRId64 " code=%d "
-					"message=%s", is_write ? "write" : "read", cdata->namespace,
+					"message=%s\n", is_write ? "write" : "read", cdata->namespace,
 					cdata->set, key->value.integer.value, status, err.message);
 		}
 	}
@@ -1966,6 +1990,7 @@ _cdt_op_async(as_key* key, const as_operations* ops,
 	as_status status;
 	as_error err;
 
+	adata->batch = false;
 	adata->start_time = cf_getus();
 	status = aerospike_key_operate_async(&cdata->client, &err,
 			&tdata->policies.operate, key, ops, _async_read_listener, adata,
