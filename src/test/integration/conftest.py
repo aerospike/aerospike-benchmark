@@ -1,6 +1,7 @@
 import base64
 import json
 import os
+import re
 import shutil
 import socket
 import ssl
@@ -20,6 +21,11 @@ PROMPTED = "secrets:asbench:pw"
 PIPED = "secrets:asbench:kp"
 # the C client adds the reason after this from 8.0.0
 CONNECT_FAILED = "ERROR Failed to connect"
+# the C client could not load the TLS key. A wrong password is usually a bad
+# decrypt, but about 1 time in 256 the AES-CBC padding check passes by chance,
+# and OpenSSL then fails to decode the garbage instead.
+TLS_KEY_FAILED = re.compile(r"ERROR (Failed to decrypt private key|"
+		r"Private key password is invalid|PEM_read_bio_PrivateKey failed)")
 
 AGENT_IMAGE = "aerospike/aerospike-secret-agent"
 AGENT_TAG = "1.1.0"

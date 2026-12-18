@@ -12,6 +12,7 @@ import time
 import pytest
 
 import lib
+from conftest import TLS_KEY_FAILED
 
 ROOT = lib.absolute_path("../../..")
 SECRET = "s3cr3t-pw"
@@ -232,10 +233,10 @@ def test_tls_key_fixture_tells_passwords_apart(tmp_path):
 	rc, out = run_tls_key(key, "pw")
 	assert(rc != 0)
 	assert("Failed to connect" in out), out
-	assert("private key" not in out.lower()), out
+	assert(not TLS_KEY_FAILED.search(out)), out
 	rc, out = run_tls_key(key, "wrong")
 	assert(rc != 0)
-	assert("private key" in out.lower()), out
+	assert(TLS_KEY_FAILED.search(out)), out
 
 
 @pytest.mark.parametrize("contents", [b"pw\n\n", b"pw\r", b"pw\nmore",
@@ -247,7 +248,7 @@ def test_tls_keyfile_password_file_first_line(tmp_path, contents):
 	rc, out = run_tls_key(key, "file:%s" % path)
 	assert(rc != 0)
 	assert("Failed to connect" in out), out
-	assert("private key" not in out.lower()), out
+	assert(not TLS_KEY_FAILED.search(out)), out
 
 
 def test_tls_keyfile_password_file_empty_first_line(tmp_path):
@@ -268,7 +269,7 @@ def test_tls_keyfile_password_file_stops_at_first_line(tmp_path):
 			timeout=10)
 	assert(rc != 0)
 	assert("Failed to connect" in out), out
-	assert("private key" not in out.lower()), out
+	assert(not TLS_KEY_FAILED.search(out)), out
 
 
 def test_piped_tls_keyfile_password_b64(tmp_path):
@@ -279,7 +280,7 @@ def test_piped_tls_keyfile_password_b64(tmp_path):
 	assert(rc != 0)
 	assert("Enter TLS-Keyfile Password" not in out), out
 	assert("Failed to connect" in out), out
-	assert("private key" not in out.lower()), out
+	assert(not TLS_KEY_FAILED.search(out)), out
 
 
 def test_piped_tls_keyfile_password_file(tmp_path):
@@ -291,7 +292,7 @@ def test_piped_tls_keyfile_password_file(tmp_path):
 	assert(rc != 0)
 	assert("Enter TLS-Keyfile Password" not in out), out
 	assert("Failed to connect" in out), out
-	assert("private key" not in out.lower()), out
+	assert(not TLS_KEY_FAILED.search(out)), out
 
 
 @pytest.mark.parametrize("piped", [" pw \r\n", " pw \n", "\t pw "])
@@ -301,7 +302,7 @@ def test_piped_tls_keyfile_password_trimmed(tmp_path, piped):
 		"--tls-keyfile-password"], stdin=piped, gen_bench=False)
 	assert(rc != 0)
 	assert("Failed to connect" in out), out
-	assert("private key" not in out.lower()), out
+	assert(not TLS_KEY_FAILED.search(out)), out
 
 
 def test_piped_tls_keyfile_password_padded_env(tmp_path):
@@ -311,7 +312,7 @@ def test_piped_tls_keyfile_password_padded_env(tmp_path):
 		env={ENV_VAR: "pw"}, gen_bench=False)
 	assert(rc != 0)
 	assert("Failed to connect" in out), out
-	assert("private key" not in out.lower()), out
+	assert(not TLS_KEY_FAILED.search(out)), out
 
 
 def test_piped_cut_off_padded_tls_keyfile_password_fails():
@@ -329,7 +330,7 @@ def test_tls_keyfile_password_padded_env(tmp_path):
 		gen_bench=False)
 	assert(rc != 0)
 	assert("Failed to connect" in out), out
-	assert("private key" not in out.lower()), out
+	assert(not TLS_KEY_FAILED.search(out)), out
 
 
 def test_tls_keyfile_password_padded_literal(tmp_path):
@@ -337,14 +338,14 @@ def test_tls_keyfile_password_padded_literal(tmp_path):
 	rc, out = run_tls_key(key, "  pw \t")
 	assert(rc != 0)
 	assert("Failed to connect" in out), out
-	assert("private key" not in out.lower()), out
+	assert(not TLS_KEY_FAILED.search(out)), out
 
 
 def test_tls_keyfile_password_nbsp_not_trimmed(tmp_path):
 	key = encrypted_key(tmp_path, "pw")
 	rc, out = run_tls_key(key, " pw")
 	assert(rc != 0)
-	assert("private key" in out.lower()), out
+	assert(TLS_KEY_FAILED.search(out)), out
 
 
 @pytest.mark.parametrize("piped", ["admin\0" + "0" * 200 + "\n", "ad\0min\n",
@@ -367,7 +368,7 @@ def test_piped_tls_keyfile_password_with_nul_fails(tmp_path, piped):
 			"byte\n" in out), out
 	assert(rc != 0)
 	assert("Failed to connect" not in out), out
-	assert("private key" not in out.lower()), out
+	assert(not TLS_KEY_FAILED.search(out)), out
 
 
 def test_piped_password_reads_one_line():
@@ -390,7 +391,7 @@ def test_piped_password_then_tls_keyfile_password(tmp_path):
 		"--tls-keyfile", str(key), "--tls-keyfile-password"],
 		"admin\nkp-s3cr3t\nmore\n", gen_bench=False)
 	assert("Failed to connect" in out), out
-	assert("private key" not in out.lower()), out
+	assert(not TLS_KEY_FAILED.search(out)), out
 	assert(rest == b"more\n"), out
 
 
@@ -460,7 +461,7 @@ def test_typed_tls_keyfile_password_is_trimmed_and_resolved(tmp_path):
 	assert(rc != 0)
 	assert("Enter TLS-Keyfile Password: " in out), out
 	assert("Failed to connect" in out), out
-	assert("private key" not in out.lower()), out
+	assert(not TLS_KEY_FAILED.search(out)), out
 
 
 def typed_job_args(tmp_path, label):
@@ -490,7 +491,7 @@ def test_ignored_ctrl_c_does_not_end_typed_password(tmp_path, label):
 	job = lib.run_job(typed_job_args(tmp_path, label), SECRET, keys=b"\x03",
 			ignore=[signal.SIGINT])
 	assert("Failed to connect" in job.out), job.out
-	assert("private key" not in job.out.lower()), job.out
+	assert(not TLS_KEY_FAILED.search(job.out)), job.out
 
 
 @pytest.mark.parametrize("label", ["--password", "--tls-keyfile-password"])
@@ -498,7 +499,7 @@ def test_ctrl_z_does_not_stop_typed_password(tmp_path, label):
 	job = lib.run_job(typed_job_args(tmp_path, label), SECRET, keys=b"\x1a")
 	assert(not os.WIFSTOPPED(job.status)), "asbench stopped with echo off"
 	assert("Failed to connect" in job.out), job.out
-	assert("private key" not in job.out.lower()), job.out
+	assert(not TLS_KEY_FAILED.search(job.out)), job.out
 
 
 @pytest.mark.parametrize("label", ["--password", "--tls-keyfile-password"])
@@ -778,7 +779,7 @@ def test_tls_keyfile_password_1024_bytes(tmp_path):
 			gen_bench=False)
 		assert(rc != 0)
 		assert("Failed to connect" in out), out
-		assert("private key" not in out.lower()), out
+		assert(not TLS_KEY_FAILED.search(out)), out
 
 
 @pytest.mark.parametrize("value,env,message", [
