@@ -1,5 +1,6 @@
 
 import os
+import re
 import tempfile
 
 import pytest
@@ -100,3 +101,27 @@ def test_random_deletes_without_writes(latency, mode):
 	# the deletes are counted as writes
 	assert("write(tps=" in out), out
 	assert(len(lib.scan_records()) < 1000), out
+
+
+# TOOLS-4613: as for inserts, only the last thread's last batch of deletes can
+# go past --keys, and the warning comes only when it does.
+DELETE_OVERRUN = re.compile(r" WARN .*?(?:(\d+) )?more than --keys records "
+		r"will be deleted")
+
+@pytest.mark.parametrize("args, extra", [
+		(["--keys", "50"], 0),
+		(["--keys", "20", "--batch-delete-size", "2"], 0),
+		(["--keys", "20", "--batch-delete-size", "10"], 8),
+		(["--keys", "25", "--batch-delete-size", "10", "--async"], 5)],
+		ids=["single", "batch_whole_shares", "batch_overrun",
+		"async_batch_overrun"])
+def test_linear_delete_overrun_warning(args, extra):
+	lib.run_benchmark(["--workload", "I", "--start-key", "0", "--keys", "100"])
+	rc, out = lib.run_benchmark_output(["--workload", "DB", "--start-key", "0"] +
+			args, do_reset=False)
+
+	assert(rc == 0), out
+	# one warning per line, with the count, or none at all
+	assert([int(n) if n else None for n in DELETE_OVERRUN.findall(out)] ==
+			([extra] if extra else [])), out
+	assert(len(lib.scan_records()) == 100 - int(args[1]) - extra)
