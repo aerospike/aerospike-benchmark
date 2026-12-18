@@ -199,7 +199,9 @@ _OBJECTS = $(patsubst src/main/%.c,%.o,$(_SRC))
 
 _HDR_OBJECTS = hdr_histogram.o hdr_histogram_log.o hdr_encoding.o hdr_time.o
 
-_TEST_SRC = $(shell find src/test -type f -name '*.c')
+# the unit tests: other C under src/test, such as the FIPS test's probe, is
+# built elsewhere
+_TEST_SRC = $(shell find src/test/unit -type f -name '*.c')
 _TEST_OBJECTS = $(patsubst src/test/%.c,%.o,$(_TEST_SRC))
 
 MAIN_OBJECT = $(addprefix target/obj/,$(_MAIN_OBJECT))

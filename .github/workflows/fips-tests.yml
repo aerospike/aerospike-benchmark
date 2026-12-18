@@ -9,8 +9,13 @@ on:
 
 jobs:
   fips:
-    name: FIPS e2e
-    runs-on: ubuntu-24.04
+    # FIPS mode is supported on Intel/AMD64 and ARM64 alike
+    name: FIPS e2e (${{ matrix.host }})
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [ ubuntu-24.04, ubuntu-24.04-arm ]
+    runs-on: ${{ matrix.host }}
     permissions:
       contents: read
     steps:
