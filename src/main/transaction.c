@@ -1477,10 +1477,9 @@ LOCAL_HELPER void
 _async_val_listener(as_error* err, as_val* val, void* udata,
 		as_event_loop* event_loop)
 {
+	// the client destroys val once this returns, so destroying it here too
+	// freed it twice: any async UDF that returned a value corrupted the heap
 	_async_listener(err, udata, event_loop);
-	if (val != NULL) {
-		as_val_destroy(val);
-	}
 }
 
 LOCAL_HELPER struct async_data_s*
