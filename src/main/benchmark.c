@@ -84,6 +84,7 @@ run_benchmark(args_t* args)
 	atomic_init(&data.read_timeout_count, 0);
 	atomic_init(&data.read_error_count, 0);
 	atomic_init(&data.write_count, 0);
+	atomic_init(&data.write_miss_count, 0);
 	atomic_init(&data.write_timeout_count, 0);
 	atomic_init(&data.write_error_count, 0);
 	atomic_init(&data.udf_count, 0);

@@ -129,6 +129,8 @@ typedef struct clientdata_s {
 	_Atomic(uint64_t) read_error_count;
 
 	_Atomic(uint64_t) write_count;
+	// deletes of records that don't exist
+	_Atomic(uint64_t) write_miss_count;
 	_Atomic(uint64_t) write_timeout_count;
 	_Atomic(uint64_t) write_error_count;
 

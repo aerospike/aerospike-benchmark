@@ -964,8 +964,20 @@ def run_benchmark_output(args, ip=None, port=PORT, do_reset=True):
 	print(proc.stdout)
 	return proc.returncode, proc.stdout
 
-READ_STATS = re.compile(r"\bread\(tps=\d+ \(hit=(\d+) miss=(\d+)\) "
-		r"timeouts=(\d+) errors=(\d+)\)")
+def _stats(kind):
+	return re.compile(r"\b" + kind + r"\(tps=\d+ \(hit=(\d+) miss=(\d+)\) "
+			r"timeouts=(\d+) errors=(\d+)\)")
+
+READ_STATS = _stats("read")
+WRITE_STATS = _stats("write")
+
+
+def _totals(stats, out):
+	totals = [0, 0, 0, 0]
+	for match in stats.finditer(out):
+		totals = [t + int(n) for t, n in zip(totals, match.groups())]
+	return types.SimpleNamespace(hits=totals[0], misses=totals[1],
+			timeouts=totals[2], errors=totals[3])
 
 
 def read_totals(out):
@@ -973,11 +985,14 @@ def read_totals(out):
 	The read hits, misses, timeouts and errors that asbench's periodic stats
 	lines in out add up to.
 	"""
-	totals = [0, 0, 0, 0]
-	for match in READ_STATS.finditer(out):
-		totals = [t + int(n) for t, n in zip(totals, match.groups())]
-	return types.SimpleNamespace(hits=totals[0], misses=totals[1],
-			timeouts=totals[2], errors=totals[3])
+	return _totals(READ_STATS, out)
+
+
+def write_totals(out):
+	"""
+	The same for writes, which include deletes.
+	"""
+	return _totals(WRITE_STATS, out)
 
 
 def create_index(kind, bin_name, index_name, index_type=None):

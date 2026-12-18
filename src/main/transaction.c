@@ -330,7 +330,12 @@ _write_record_sync(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord,
 	}
 
 	// Handle error conditions.
-	if (status == AEROSPIKE_ERR_TIMEOUT) {
+	if (status == AEROSPIKE_ERR_RECORD_NOT_FOUND) {
+		// writes replace or create, so only a delete (a write that removes
+		// every bin) finds no record: a miss, as for a read, not an error
+		cdata->write_miss_count++;
+	}
+	else if (status == AEROSPIKE_ERR_TIMEOUT) {
 		cdata->write_timeout_count++;
 	}
 	else {
@@ -1389,11 +1394,17 @@ _async_listener(as_error* err, void* udata, as_event_loop* event_loop)
 		// avoid conditional logic)
 		adata->ev_loop = event_loop;
 	}
-	else if (adata->op == read_op &&
+	else if ((adata->op == read_op || adata->op == delete_op) &&
 			err->code == AEROSPIKE_ERR_RECORD_NOT_FOUND) {
-		// as on the sync paths, reading a record that isn't there is a miss,
-		// not an error, and the event loop served it as it serves a hit
-		cdata->read_miss_count++;
+		// as on the sync paths, reading or deleting a record that isn't there
+		// is a miss, not an error, and the event loop served it as it serves
+		// a hit
+		if (adata->op == read_op) {
+			cdata->read_miss_count++;
+		}
+		else {
+			cdata->write_miss_count++;
+		}
 		adata->ev_loop = event_loop;
 	}
 	else {

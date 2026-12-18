@@ -319,6 +319,7 @@ LOCAL_HELPER void
 clear_cdata_counts(cdata_t* cdata)
 {
 	cdata->write_count = 0;
+	cdata->write_miss_count = 0;
 	cdata->write_timeout_count = 0;
 	cdata->write_error_count = 0;
 	cdata->read_hit_count = 0;
