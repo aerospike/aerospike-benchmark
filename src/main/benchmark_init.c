@@ -2576,9 +2576,10 @@ _load_defaults_post(args_t* args)
 			stage->workload_str = strdup("RU");
 		}
 
+		// on success the stages are valid. On failure they are already freed
+		// and invalid, so _free_args() doesn't free them again.
 		res = stages_set_defaults_and_parse(&args->stages, &args->stage_defs,
 				args);
-		args->stages.valid = true;
 		free_stage_defs(&args->stage_defs);
 	}
 
