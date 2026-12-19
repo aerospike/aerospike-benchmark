@@ -62,7 +62,8 @@ function assert_system_openssl() {
 #
 # A library passes when any of its members has stack protection. Inside
 # libaerospike.a, Lua and mod-lua don't have it (see the Makefile's hardening
-# comment), so this check doesn't cover them.
+# comment), so this check doesn't cover them. Once CLIENT-6326 is fixed, check
+# each compilation unit instead.
 function assert_hardening() {
 	local bin="target/asbench"
 	local header segments dynamic own lib fail=0

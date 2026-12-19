@@ -64,6 +64,7 @@ endif
 # libaerospike.a. mod-lua's build compiles Lua with -fno-stack-protector. The C
 # client passes mod-lua its own flags instead of these, so mod-lua has stack
 # protection only where the compiler adds it by default, as on Ubuntu.
+# CLIENT-6326 is the fix.
 #
 # build_package.sh checks asbench's own objects and the bundled libraries.
 FORTIFY_DEFAULT := $(shell echo | $(CC) -O2 -dM -E - 2>/dev/null | grep -c _FORTIFY_SOURCE)
