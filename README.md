@@ -21,6 +21,8 @@ Additional external dependencies:
  * libev, libuv, or libevent, if an event library is used
  * If on macOS install via `brew`
 
+On macOS, asbench supports Apple silicon (arm64) on macOS 15 or later, as the C client 8.0.0 does: the client dropped Intel Macs in 7.6.0 and macOS 14 in 8.0.0, and the macOS packages are built for those platforms only.
+
 This project uses git submodules, so you will need to initialize and update submodules before building this project.
 
 	$ git submodule update --init --recursive

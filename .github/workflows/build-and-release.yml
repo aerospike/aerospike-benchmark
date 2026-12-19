@@ -371,12 +371,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # One publisher per arch (the oldest runner): every leg of an arch now
-        # builds the same file name, so a second uploader would collide. The
-        # unmarked legs still build and test, which is the point of the matrix.
+        # ARM64 only: the C client dropped Intel Macs in 7.6.0, and macOS 14
+        # in 8.0.0. One publisher per arch (the oldest runner): every leg of an
+        # arch builds the same file name, so a second uploader would collide.
+        # The unmarked legs still build and test, which is the point of the
+        # matrix.
         include:
-          - { os: macos-15-intel, openssl-path: /usr/local/opt/openssl@3, ev-path: /usr/local, publish: true }
-          - { os: macos-26-intel, openssl-path: /usr/local/opt/openssl@3, ev-path: /usr/local }
           - { os: macos-15, openssl-path: /opt/homebrew/opt/openssl@3, ev-path: /opt/homebrew, publish: true }
           - { os: macos-26, openssl-path: /opt/homebrew/opt/openssl@3, ev-path: /opt/homebrew }
     runs-on: ${{ matrix.os }}
@@ -384,7 +384,7 @@ jobs:
       # Keep in step with MACOS_MIN_VERSION in pkg/Makefile. Job level, not
       # step level: the c-client submodule is compiled by its own step and must
       # carry the same floor.
-      MACOSX_DEPLOYMENT_TARGET: "14.0"
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@fa2e9d605c4eeb9fcad4c99c224cee0c6c7f3594 # v2.16.0
@@ -403,9 +403,7 @@ jobs:
 
       - name: Install build dependencies (Homebrew)
         run: |
-          # No automake. Nothing in the build uses it. On the Intel runners
-          # Homebrew has no bottle for it, so it builds it from source and fails
-          # whenever ftp.gnu.org times out.
+          # No automake: nothing in the build uses it.
           brew install libev openssl@3
 
       - name: Cache asbench binary
@@ -679,7 +677,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15-intel, macos-26-intel, macos-15, macos-26]
+        # the oldest and newest supported macOS, ARM64 only
+        os: [macos-15, macos-26]
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
