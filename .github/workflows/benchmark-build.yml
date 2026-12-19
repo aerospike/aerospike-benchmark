@@ -14,6 +14,12 @@ jobs:
     strategy:
       matrix: 
         ev-lib: [libev, libuv, libevent]
+        # the oldest and newest Python the tests support: 3.14 is the newest
+        # the aerospike client has wheels for
+        include:
+          - { ev-lib: libev, python: "3.11" }
+          - { ev-lib: libuv, python: "3.14" }
+          - { ev-lib: libevent, python: "3.11" }
     env:
       LIBYAML_VERSION: 0.2.5
       LIBCHECK_VERSION: 0.15.2
@@ -25,6 +31,10 @@ jobs:
       with:
         egress-policy: audit
 
+    - name: Set up Python ${{ matrix.python }}
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: ${{ matrix.python }}
     - name: Install event libs
       run: |
         if [ "$RUNNER_OS" == "Linux" ]; then
