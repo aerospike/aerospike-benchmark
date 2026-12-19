@@ -21,6 +21,8 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.."))
 # 9.6 ships OpenSSL 3.2.2, the oldest the package is tested against
 RHEL_IMAGE = "redhat/ubi9"
 RHEL_TAG = "9.6"
+# the multi-arch index of RHEL_TAG; see enterprise.py on updating it
+RHEL_DIGEST = "sha256:dec374e05cc13ebbc0975c9f521f3db6942d27f8ccdf06b180160490eef8bdbc"
 PACKAGE_VERSION = "0.0.0-fips"
 OWNER_LABEL = "asbench-fips-owner"
 FIPS_ENV = {"OPENSSL_FORCE_FIPS_MODE": "1"}
@@ -182,7 +184,7 @@ def rhel_container(docker_client, name, labels, network, volumes):
 	ends.
 	"""
 	container = docker_client.containers.run(
-			"%s:%s" % (RHEL_IMAGE, RHEL_TAG),
+			enterprise.ref(RHEL_IMAGE, RHEL_DIGEST),
 			command="sleep infinity",
 			name="asbench-fips-%s-%d" % (name, os.getpid()),
 			labels=labels,
@@ -319,7 +321,7 @@ def cluster():
 		network = docker_client.networks.create("asbench-fips-%d" % os.getpid(),
 				labels=labels)
 		stack.callback(quietly, network.remove, "network")
-		enterprise.pull(docker_client, RHEL_IMAGE, RHEL_TAG)
+		enterprise.pull(docker_client, RHEL_IMAGE, RHEL_DIGEST)
 
 		# the node starts while the package builds
 		server = stack.enter_context(enterprise.node(docker_client,

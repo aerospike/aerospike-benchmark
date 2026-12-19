@@ -67,7 +67,10 @@ WORK_DIRECTORY = "work-%d" % PORT
 LUA_DIRECTORY = WORK_DIRECTORY + "/lua"
 CONTAINER_LABEL = "asbench-integration"
 CONTAINER_OWNER_LABEL = "asbench-integration-pid"
-SERVER_IMAGE = "aerospike/aerospike-server:8.2.0.0"
+# 8.2.0.0, by the digest of its multi-arch index; see src/test/enterprise.py on
+# updating it
+SERVER_IMAGE = ("aerospike/aerospike-server@"
+		"sha256:84999457c37800f711b195f562504710f7150d02134bb0c741563168a8105365")
 CLUSTER_READY_TIMEOUT = 60
 STATE_DIRECTORIES = ["state-%d" % i for i in range(1, N_NODES+1)]
 UDF_DIRECTORIES = ["udf-%d" % i for i in range(1, N_NODES+1)]

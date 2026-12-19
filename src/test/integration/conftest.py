@@ -32,7 +32,8 @@ TLS_KEY_FAILED = re.compile(r"ERROR (Failed to decrypt private key|"
 		r"Private key password is invalid|PEM_read_bio_PrivateKey failed)")
 
 AGENT_IMAGE = "aerospike/aerospike-secret-agent"
-AGENT_TAG = "1.1.0"
+# 1.1.0, by its digest (amd64 only); see src/test/enterprise.py on updating it
+AGENT_DIGEST = "sha256:b91d6e862f561e2d5ec72f0dcd428489a2c806cd005a915df6f657fe851e2233"
 AGENT_PORT = "3005/tcp"
 AGENT_DIR = "/opt/work"
 AGENT_MAGIC = 0x51DEC1CC
@@ -185,7 +186,7 @@ def start_agent(containers, dir, name, tls):
 			"  level: debug\n" % (AGENT_DIR, AGENT_DIR))
 
 	container = lib.DOCKER_CLIENT.containers.run(
-			"%s:%s" % (AGENT_IMAGE, AGENT_TAG),
+			"%s@%s" % (AGENT_IMAGE, AGENT_DIGEST),
 			command="--config-file %s/%s" % (AGENT_DIR, config),
 			name="asbench-test-secret-agent-%s-%s" % (name, uuid.uuid4().hex[:12]),
 			ports={AGENT_PORT: ("127.0.0.1", None)},
@@ -231,9 +232,9 @@ def agent(files):
 		ip_cert = make_cert(files.dir, "agent-ip", ca, "IP:127.0.0.1")
 
 		try:
-			lib.DOCKER_CLIENT.images.get("%s:%s" % (AGENT_IMAGE, AGENT_TAG))
+			lib.DOCKER_CLIENT.images.get("%s@%s" % (AGENT_IMAGE, AGENT_DIGEST))
 		except Exception:
-			lib.DOCKER_CLIENT.images.pull(AGENT_IMAGE, tag=AGENT_TAG,
+			lib.DOCKER_CLIENT.images.pull("%s@%s" % (AGENT_IMAGE, AGENT_DIGEST),
 					platform="linux/amd64")
 
 		port = start_agent(containers, files.dir, "tcp", None)

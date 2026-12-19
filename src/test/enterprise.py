@@ -10,9 +10,16 @@ import time
 import aerospike
 import pytest
 
+# Test images are pulled by digest: the node gets the feature key, and a tag
+# can be moved to another image, a digest can't. Each digest is the multi-arch
+# index of the tag named next to it. To move to another tag, take the index
+# digest from Docker Hub, as "Digest" on the tag's page or from
+#   curl -fsSL https://hub.docker.com/v2/repositories/<image>/tags/<tag> | jq -r .digest
+# and update the tag and the digest together.
 SERVER_IMAGE = "aerospike/aerospike-server-enterprise"
 # the first release whose nodes accept TLS 1.3 (SERVER-2417)
 SERVER_TAG = "8.2.1.0"
+SERVER_DIGEST = "sha256:62ff78b0d89f1a479ddec88361d053c4947ca735566ec98fbd9b682aa4c5eb9d"
 READY_TIMEOUT = 60
 
 
@@ -33,11 +40,21 @@ def feature_key(purpose):
 	return key
 
 
-def pull(docker_client, image=SERVER_IMAGE, tag=SERVER_TAG):
+def ref(image, digest):
+	"""
+	The reference that pulls image by digest.
+	"""
+	return "%s@%s" % (image, digest)
+
+
+def pull(docker_client, image=SERVER_IMAGE, digest=SERVER_DIGEST):
+	"""
+	Pulls image by digest, unless it's already here.
+	"""
 	try:
-		docker_client.images.get("%s:%s" % (image, tag))
+		docker_client.images.get(ref(image, digest))
 	except Exception:
-		docker_client.images.pull(image, tag=tag)
+		docker_client.images.pull(ref(image, digest))
 
 
 def cluster_stable(client):
@@ -59,7 +76,7 @@ def node(docker_client, name, work, conf_dir, ports, key, labels,
 	"""
 	pull(docker_client)
 	container = docker_client.containers.run(
-			"%s:%s" % (SERVER_IMAGE, SERVER_TAG),
+			ref(SERVER_IMAGE, SERVER_DIGEST),
 			command="/usr/bin/asd --foreground --config-file "
 				"%s/aerospike.conf" % conf_dir,
 			name=name,
