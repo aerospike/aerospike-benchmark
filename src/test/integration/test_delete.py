@@ -164,11 +164,17 @@ def test_linear_delete_misses_missing_records(mode):
 # TOOLS-4774: a linear delete stage's statistics lines count every delete it
 # made, sync or async. An async stage ends only after every command it issued
 # has completed. A batch counts once.
+#
+# TOOLS-2054: so does one on several event loops, whose completions take keys
+# from one shared counter.
 @pytest.mark.parametrize("mode, commands", [
 		([], 1000),
 		(["--async"], 1000),
-		(["--async", "--batch-delete-size", "10"], 100)],
-		ids=["sync", "async", "async_batch"])
+		(["--async", "--batch-delete-size", "10"], 100),
+		(["--async", "--event-loops", "4", "--async-max-commands", "200"], 1000),
+		(["--async", "--event-loops", "4", "--async-max-commands", "200", "--batch-delete-size", "10"], 100)],
+		ids=["sync", "async", "async_batch", "async_4_loops",
+			"async_4_loops_batch"])
 def test_linear_delete_reports_every_delete(mode, commands):
 	lib.run_benchmark(["--workload", "I", "--start-key", "0", "--keys", "1000"])
 	rc, out = lib.run_benchmark_output(["--workload", "DB", "--start-key", "0",
@@ -200,9 +206,38 @@ def test_random_deletes_keep_deleting(mode):
 	assert(len(lib.scan_records()) < 999)
 
 
+# TOOLS-2054: a throttled async linear delete stage keeps the dispatcher, which
+# stops when the shared key counter runs out, and deletes every key.
+def test_linear_delete_async_throttled():
+	lib.run_benchmark(["--workload", "I", "--start-key", "0", "--keys", "200"])
+	rc, out = lib.run_benchmark_output(["--workload", "DB", "--start-key", "0",
+			"--keys", "200", "-z", "1", "--async", "--throughput", "200"],
+			do_reset=False)
+
+	assert(rc == 0), out
+	writes = lib.write_totals(out)
+	slack = lib.stats_lines(lib.WRITE_STATS, out) - 1
+	assert(abs(writes.hits - 200) <= slack), out
+	assert(writes.misses == 0 and writes.errors == 0), out
+	assert(len(lib.scan_records()) == 0)
+
+
 DELETE_STATS = ("client_delete_success", "client_delete_not_found",
 		"client_write_success", "batch_sub_delete_success",
 		"batch_sub_delete_not_found", "batch_sub_write_success")
+
+def assert_batched(delta, kind, total):
+	"""
+	The commands of a batch stage add up to total, in the server's batch_sub_
+	and client_ statistics of one kind (delete or write), and most are batch
+	sub-commands. The C client sends a node's one-key share of a batch as a
+	single-record command, which the server counts in client_. On the 2-node
+	test cluster a 10-key batch splits 9 to 1 often enough to see.
+	"""
+	batch, single = delta["batch_sub_" + kind + "_success"], \
+		delta["client_" + kind + "_success"]
+	assert(batch + single == total), delta
+	assert(batch >= total * 9 // 10), delta
 
 # TOOLS-2223: a delete of the whole record is a record delete, which the server
 # counts as a delete, not a write, single or batch, sync or async.
@@ -220,8 +255,11 @@ def test_linear_delete_is_record_delete(mode, batch):
 	delta = lib.stats_delta(before, lib.namespace_stats(*DELETE_STATS))
 
 	assert(rc == 0), out
-	deletes = "batch_sub_delete_success" if batch else "client_delete_success"
-	assert(delta[deletes] == 100), delta
+	if batch:
+		assert_batched(delta, "delete", 100)
+	else:
+		assert(delta["client_delete_success"] == 100), delta
+		assert(delta["batch_sub_delete_success"] == 0), delta
 	assert(delta["client_write_success"] == 0), delta
 	assert(delta["batch_sub_write_success"] == 0), delta
 	assert(len(lib.scan_records()) == 0)
@@ -268,8 +306,11 @@ def test_bin_delete_is_write(mode):
 	delta = lib.stats_delta(before, lib.namespace_stats(*DELETE_STATS))
 
 	assert(rc == 0), out
-	writes = "batch_sub_write_success" if mode else "client_write_success"
-	assert(delta[writes] == 100), delta
+	if mode:
+		assert_batched(delta, "write", 100)
+	else:
+		assert(delta["client_write_success"] == 100), delta
+		assert(delta["batch_sub_write_success"] == 0), delta
 	assert(delta["client_delete_success"] == 0), delta
 	assert(delta["batch_sub_delete_success"] == 0), delta
 
