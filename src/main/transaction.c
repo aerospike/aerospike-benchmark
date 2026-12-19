@@ -12,6 +12,8 @@
 
 #include <aerospike/aerospike_batch.h>
 #include <aerospike/aerospike_key.h>
+// as_event_execute(), to run a task on an event loop's thread
+#include <aerospike/as_event_internal.h>
 #include <citrusleaf/cf_clock.h>
 
 #include <benchmark.h>
@@ -25,9 +27,13 @@
 // Typedefs & constants.
 //
 
+struct async_run_s;
+
 struct async_data_s {
 	cdata_t* cdata;
 	stage_t* stage;
+	// the async stage this slot runs in
+	struct async_run_s* run;
 	// queue to place this item back on once the callback has finished
 	queue_t* adata_q;
 
@@ -49,6 +55,50 @@ struct async_data_s {
 		udf_op
 	} op;
 };
+
+// the slots an event loop's completions freed, which one task on that loop
+// issues together. Only that loop's thread touches them.
+struct async_pending_s {
+	struct async_data_s** slots;
+	uint32_t n;
+	bool scheduled;
+};
+
+// An async stage's commands. An unthrottled stage issues each next command
+// from the completion of the last (TOOLS-2054): its dispatcher thread only
+// starts the first commands, rather than spinning while waiting for a free
+// slot. A completion doesn't issue the next command from within itself: it
+// adds its slot to its event loop's pending slots, and one task, queued to
+// that loop, issues all that have gathered. Issuing each command from within
+// its completion was 17% to 35% slower with one event loop, and a task for
+// each command costs a lock and a wakeup each. A throttled stage issues every
+// command from the dispatcher, which sleeps between them.
+struct async_run_s {
+	tdata_t* tdata;
+	cdata_t* cdata;
+	const stage_t* stage;
+	queue_t* adata_q;
+
+	// whether completions issue the next commands
+	bool from_completions;
+	// a copy of tdata for each event loop, with its own random generator, for
+	// the commands that loop's completions issue
+	tdata_t* loop_tdatas;
+	uint32_t n_loops;
+	struct async_pending_s* pending;
+
+	// a linear stage's next key, which every issuer takes from
+	_Atomic(uint64_t) next_key;
+
+	// cumulative shares of the random workloads, in _random_fp() units
+	uint32_t read_pct;
+	uint32_t write_pct;
+};
+
+// how deep this thread is in issuing a command from a completion, or the
+// dispatcher's issue of one. A command that fails before it is sent calls its
+// listener from within the issue, which must not issue again from there.
+static _Thread_local uint32_t tl_issue_depth = 0;
 
 // the kind of command an async listener completes, which its -d label names
 typedef enum {
@@ -171,17 +221,6 @@ LOCAL_HELPER void _async_val_listener(as_error* err, as_val* val, void* udata,
 		as_event_loop* event_loop);
 LOCAL_HELPER void _async_cdt_listener(as_error* err, as_record* rec, void* udata,
 		as_event_loop* event_loop);
-LOCAL_HELPER struct async_data_s* queue_pop_wait(queue_t* adata_q);
-LOCAL_HELPER void linear_writes_async(tdata_t* tdata, cdata_t* cdata,
-	   thr_coord_t* coord, const stage_t* stage, queue_t* adata_q);
-LOCAL_HELPER void random_read_write_async(tdata_t* tdata, cdata_t* cdata,
-	   thr_coord_t* coord, const stage_t* stage, queue_t* adata_q);
-LOCAL_HELPER void random_read_write_udf_async(tdata_t* tdata, cdata_t* cdata,
-	   thr_coord_t* coord, const stage_t* stage, queue_t* adata_q);
-LOCAL_HELPER void linear_deletes_async(tdata_t* tdata, cdata_t* cdata,
-	   thr_coord_t* coord, const stage_t* stage, queue_t* adata_q);
-LOCAL_HELPER void random_read_write_delete_async(tdata_t* tdata, cdata_t* cdata,
-	   thr_coord_t* coord, const stage_t* stage, queue_t* adata_q);
 
 // Main worker thread helper methods
 LOCAL_HELPER void _set_stage_policies(tdata_t* tdata, stage_t* stage);
@@ -209,8 +248,11 @@ LOCAL_HELPER void random_cdt_op(tdata_t* tdata, cdata_t* cdata,
 		thr_coord_t* coord, const stage_t* stage, bool is_write);
 LOCAL_HELPER void random_cdt(tdata_t* tdata, cdata_t* cdata,
 		thr_coord_t* coord, const stage_t* stage);
-LOCAL_HELPER void random_cdt_async(tdata_t* tdata, cdata_t* cdata,
-		thr_coord_t* coord, const stage_t* stage, queue_t* adata_q);
+LOCAL_HELPER bool _async_issue(struct async_run_s* run, tdata_t* tdata,
+		struct async_data_s* adata);
+LOCAL_HELPER bool _async_issue_guarded(struct async_run_s* run,
+		tdata_t* tdata, struct async_data_s* adata);
+LOCAL_HELPER void _async_issue_pending(as_event_loop* event_loop, void* udata);
 LOCAL_HELPER void _init_cdt_stage(const cdata_t* cdata, tdata_t* tdata,
 		const stage_t* stage);
 LOCAL_HELPER void _terminate_cdt_stage(tdata_t* tdata);
@@ -1538,6 +1580,29 @@ _async_listener(as_error* err, void* udata, as_event_loop* event_loop,
 		}
 	}
 
+	// an unthrottled stage issues this slot's next command now, on this
+	// event loop, unless the stage is over, or this completion is a failure
+	// before sending, called from within an issue: then the slot goes back on
+	// the queue, for the dispatcher
+	struct async_run_s* run = adata->run;
+
+	if (run->from_completions && tl_issue_depth == 0 && event_loop != NULL &&
+			run->tdata->do_work) {
+		struct async_pending_s* pending = &run->pending[event_loop->index];
+
+		pending->slots[pending->n++] = adata;
+		if (pending->scheduled) {
+			return;
+		}
+		pending->scheduled = true;
+		if (as_event_execute(event_loop, _async_issue_pending, run)) {
+			return;
+		}
+		// the loop's task queue refused it: the dispatcher issues this one
+		pending->scheduled = false;
+		pending->n--;
+	}
+
 	// put this adata object back on the queue
 	queue_push(adata->adata_q, adata);
 }
@@ -1612,244 +1677,6 @@ queue_pop_wait(queue_t* adata_q)
 	return adata;
 }
 
-LOCAL_HELPER void
-linear_writes_async(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord,
-		const stage_t* stage, queue_t* adata_q)
-{
-	uint64_t key_val, end_key;
-	struct async_data_s* adata;
-
-	struct timespec wake_time;
-	uint64_t start_time;
-
-	key_val = stage->key_start;
-	end_key = stage->key_end;
-	while (tdata->do_work &&
-			key_val < end_key) {
-
-		adata = queue_pop_wait(adata_q);
-
-		clock_gettime(COORD_CLOCK, &wake_time);
-		start_time = timespec_to_us(&wake_time);
-		adata->start_time = start_time;
-
-		adata->op = write_op;
-
-		if (stage->batch_write_size <= 1) {
-			as_record* rec;
-			_gen_key(key_val, &adata->key, cdata);
-			rec = _gen_record(key_val, cdata, tdata, stage);
-
-			_write_record_async(&adata->key, rec, adata, tdata, cdata);
-
-			_destroy_record(rec, stage);
-			key_val++;
-		}
-		else {
-			as_batch_records* batch;
-
-			batch = _gen_batch_writes_sequential_keys(cdata, tdata, stage, key_val);
-			_batch_write_record_async(batch, adata, tdata, cdata);
-			key_val += stage->batch_write_size;
-		}
-
-		uint64_t pause_for =
-			dyn_throttle_pause_for(&tdata->dyn_throttle, start_time);
-		timespec_add_us(&wake_time, pause_for);
-		thr_coordinator_sleep(coord, &wake_time);
-	}
-
-	// do_async_workload() tells coord we're done once the commands in flight
-	// have completed
-}
-
-LOCAL_HELPER void
-random_read_write_async(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord,
-		const stage_t* stage, queue_t* adata_q)
-{
-	struct async_data_s* adata;
-
-	struct timespec wake_time;
-	uint64_t start_time;
-
-	uint32_t read_pct = _pct_to_fp(stage->workload.read_pct);
-
-	// since this workload has no target number of transactions to be made, we
-	// are always ready to be reaped, and so we notify the coordinator that we
-	// are finished with our required tasks and can be stopped whenever
-	thr_coordinator_complete(coord);
-
-	while (tdata->do_work) {
-
-		adata = queue_pop_wait(adata_q);
-
-		clock_gettime(COORD_CLOCK, &wake_time);
-		start_time = timespec_to_us(&wake_time);
-		adata->start_time = start_time;
-
-		// roll the die
-		uint32_t die = _random_fp(tdata->random);
-
-		if (die < read_pct) {
-			random_read_async(tdata, cdata, coord, stage, adata);
-		}
-		else {
-			random_write_async(tdata, cdata, coord, stage, adata);
-		}
-
-		uint64_t pause_for =
-			dyn_throttle_pause_for(&tdata->dyn_throttle, start_time);
-		timespec_add_us(&wake_time, pause_for);
-		thr_coordinator_sleep(coord, &wake_time);
-	}
-}
-
-LOCAL_HELPER void
-random_read_write_udf_async(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord,
-		const stage_t* stage, queue_t* adata_q)
-{
-	struct async_data_s* adata;
-
-	struct timespec wake_time;
-	uint64_t start_time;
-
-	uint32_t read_pct = _pct_to_fp(stage->workload.read_pct);
-	uint32_t write_pct = _pct_to_fp(stage->workload.write_pct);
-
-	// store the cumulative probability in write_pct
-	write_pct = read_pct + write_pct;
-
-	// since this workload has no target number of transactions to be made, we
-	// are always ready to be reaped, and so we notify the coordinator that we
-	// are finished with our required tasks and can be stopped whenever
-	thr_coordinator_complete(coord);
-
-	while (tdata->do_work) {
-
-		adata = queue_pop_wait(adata_q);
-
-		clock_gettime(COORD_CLOCK, &wake_time);
-		start_time = timespec_to_us(&wake_time);
-		adata->start_time = start_time;
-
-		// roll the die
-		uint32_t die = _random_fp(tdata->random);
-
-		if (die < read_pct) {
-			random_read_async(tdata, cdata, coord, stage, adata);
-		}
-		else if (die < write_pct) {
-			random_write_async(tdata, cdata, coord, stage, adata);
-		}
-		else {
-			random_udf_async(tdata, cdata, coord, stage, adata);
-		}
-
-		uint64_t pause_for =
-			dyn_throttle_pause_for(&tdata->dyn_throttle, start_time);
-		timespec_add_us(&wake_time, pause_for);
-		thr_coordinator_sleep(coord, &wake_time);
-	}
-}
-
-LOCAL_HELPER void
-linear_deletes_async(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord,
-		const stage_t* stage, queue_t* adata_q)
-{
-	uint64_t key_val, end_key;
-	struct async_data_s* adata;
-
-	struct timespec wake_time;
-	uint64_t start_time;
-
-	key_val = stage->key_start;
-	end_key = stage->key_end;
-	while (tdata->do_work &&
-			key_val < end_key) {
-
-			adata = queue_pop_wait(adata_q);
-
-			clock_gettime(COORD_CLOCK, &wake_time);
-			start_time = timespec_to_us(&wake_time);
-			adata->start_time = start_time;
-
-			adata->op = delete_op;
-
-		if (stage->batch_delete_size <= 1) {
-
-			as_record* rec;
-			_gen_key(key_val, &adata->key, cdata);
-			rec = _gen_nil_record(tdata, stage);
-
-			// don't destroy delete records
-			_write_record_async(&adata->key, rec, adata, tdata, cdata);
-			key_val++;
-		}
-		else {
-			as_batch_records* batch;
-
-			batch = _gen_batch_deletes_sequential_keys(cdata, tdata, stage, key_val);
-			_batch_write_record_async(batch, adata, tdata, cdata);
-			key_val += stage->batch_delete_size;
-		}
-
-		uint64_t pause_for =
-			dyn_throttle_pause_for(&tdata->dyn_throttle, start_time);
-		timespec_add_us(&wake_time, pause_for);
-		thr_coordinator_sleep(coord, &wake_time);
-	}
-
-	// do_async_workload() tells coord we're done once the commands in flight
-	// have completed
-}
-
-LOCAL_HELPER void
-random_read_write_delete_async(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord,
-		const stage_t* stage, queue_t* adata_q)
-{
-	struct async_data_s* adata;
-
-	struct timespec wake_time;
-	uint64_t start_time;
-
-	uint32_t read_pct = _pct_to_fp(stage->workload.read_pct);
-	uint32_t write_pct = _pct_to_fp(stage->workload.write_pct);
-
-	// store the cumulative probability in write_pct
-	write_pct = read_pct + write_pct;
-
-	// since this workload has no target number of transactions to be made, we
-	// are always ready to be reaped, and so we notify the coordinator that we
-	// are finished with our required tasks and can be stopped whenever
-	thr_coordinator_complete(coord);
-
-	while (tdata->do_work) {
-
-		adata = queue_pop_wait(adata_q);
-
-		clock_gettime(COORD_CLOCK, &wake_time);
-		start_time = timespec_to_us(&wake_time);
-		adata->start_time = start_time;
-
-		// roll the die
-		uint32_t die = _random_fp(tdata->random);
-
-		if (die < read_pct) {
-			random_read_async(tdata, cdata, coord, stage, adata);
-		}
-		else if (die < write_pct) {
-			random_write_async(tdata, cdata, coord, stage, adata);
-		}
-		else {
-			random_delete_async(tdata, cdata, coord, stage, adata);
-		}
-
-		uint64_t pause_for =
-			dyn_throttle_pause_for(&tdata->dyn_throttle, start_time);
-		timespec_add_us(&wake_time, pause_for);
-		thr_coordinator_sleep(coord, &wake_time);
-	}
-}
 
 
 /******************************************************************************
@@ -2158,32 +1985,243 @@ _random_cdt_op_async(tdata_t* tdata, cdata_t* cdata, const stage_t* stage,
 	}
 }
 
-LOCAL_HELPER void
-random_cdt_async(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord,
-		const stage_t* stage, queue_t* adata_q)
-{
-	struct async_data_s* adata;
-	struct timespec wake_time;
-	uint64_t start_time;
-	uint32_t read_pct = _pct_to_fp(stage->workload.read_pct);
 
-	thr_coordinator_complete(coord);
+/*
+ * issues one command of the stage on adata, with tdata's records and random
+ * generator: the dispatcher's own, or an event loop's copy. Returns false,
+ * having issued nothing, once a linear stage has no keys left.
+ */
+LOCAL_HELPER bool
+_async_issue(struct async_run_s* run, tdata_t* tdata,
+		struct async_data_s* adata)
+{
+	cdata_t* cdata = run->cdata;
+	const stage_t* stage = run->stage;
+
+	adata->start_time = cf_getus();
+
+	switch (stage->workload.type) {
+		case WORKLOAD_TYPE_I:
+		case WORKLOAD_TYPE_D: {
+			bool deletes = stage->workload.type == WORKLOAD_TYPE_D;
+			uint32_t batch_size = deletes ? stage->batch_delete_size :
+				stage->batch_write_size;
+			uint64_t step = batch_size <= 1 ? 1 : batch_size;
+			uint64_t key_val = atomic_fetch_add(&run->next_key, step);
+
+			if (key_val >= stage->key_end) {
+				return false;
+			}
+
+			adata->op = deletes ? delete_op : write_op;
+
+			if (batch_size <= 1) {
+				_gen_key(key_val, &adata->key, cdata);
+				if (deletes) {
+					// don't destroy delete records
+					_write_record_async(&adata->key, _gen_nil_record(tdata, stage),
+							adata, tdata, cdata);
+				}
+				else {
+					as_record* rec = _gen_record(key_val, cdata, tdata, stage);
+					_write_record_async(&adata->key, rec, adata, tdata, cdata);
+					_destroy_record(rec, stage);
+				}
+			}
+			else {
+				as_batch_records* batch = deletes ?
+					_gen_batch_deletes_sequential_keys(cdata, tdata, stage,
+							key_val) :
+					_gen_batch_writes_sequential_keys(cdata, tdata, stage,
+							key_val);
+				_batch_write_record_async(batch, adata, tdata, cdata);
+			}
+			return true;
+		}
+
+		case WORKLOAD_TYPE_RU:
+		case WORKLOAD_TYPE_RR:
+		case WORKLOAD_TYPE_RUF:
+		case WORKLOAD_TYPE_RUD: {
+			// roll the die
+			uint32_t die = _random_fp(tdata->random);
+
+			if (die < run->read_pct) {
+				random_read_async(tdata, cdata, NULL, stage, adata);
+			}
+			else if (die < run->write_pct) {
+				random_write_async(tdata, cdata, NULL, stage, adata);
+			}
+			else if (stage->workload.type == WORKLOAD_TYPE_RUF) {
+				random_udf_async(tdata, cdata, NULL, stage, adata);
+			}
+			else {
+				random_delete_async(tdata, cdata, NULL, stage, adata);
+			}
+			return true;
+		}
+
+		case WORKLOAD_TYPE_CDT: {
+			uint32_t die = _random_fp(tdata->random);
+			_random_cdt_op_async(tdata, cdata, stage, adata,
+					die >= run->read_pct);
+			return true;
+		}
+	}
+	return false;
+}
+
+/*
+ * _async_issue(), marked on this thread as an issue, so that a failure before
+ * sending, whose listener runs within it, returns the slot to the queue
+ * rather than issuing again from inside the issue
+ */
+LOCAL_HELPER bool
+_async_issue_guarded(struct async_run_s* run, tdata_t* tdata,
+		struct async_data_s* adata)
+{
+	tl_issue_depth++;
+	bool issued = _async_issue(run, tdata, adata);
+	tl_issue_depth--;
+	return issued;
+}
+
+/*
+ * the task an event loop runs to issue the slots its completions freed, with
+ * that loop's copy of tdata. A slot of a stage that is over, or of a linear
+ * stage with no keys left, goes back on the queue.
+ */
+LOCAL_HELPER void
+_async_issue_pending(as_event_loop* event_loop, void* udata)
+{
+	struct async_run_s* run = udata;
+	struct async_pending_s* pending = &run->pending[event_loop->index];
+	tdata_t* tdata = &run->loop_tdatas[event_loop->index];
+	uint32_t n = pending->n;
+
+	// an issue completes no command within itself but one that fails before
+	// sending, whose slot goes on the queue, so none is added meanwhile
+	pending->n = 0;
+	pending->scheduled = false;
+
+	for (uint32_t i = 0; i < n; i++) {
+		struct async_data_s* adata = pending->slots[i];
+
+		if (!run->tdata->do_work || !_async_issue_guarded(run, tdata, adata)) {
+			queue_push(adata->adata_q, adata);
+		}
+	}
+}
+
+/*
+ * a throttled stage: the dispatcher issues every command, and sleeps between
+ * them
+ */
+LOCAL_HELPER void
+_async_dispatch_throttled(struct async_run_s* run, thr_coord_t* coord)
+{
+	tdata_t* tdata = run->tdata;
+	struct timespec wake_time;
 
 	while (tdata->do_work) {
-		adata = queue_pop_wait(adata_q);
+		struct async_data_s* adata = queue_pop_wait(run->adata_q);
 
 		clock_gettime(COORD_CLOCK, &wake_time);
-		start_time = timespec_to_us(&wake_time);
-		adata->start_time = start_time;
+		uint64_t start_time = timespec_to_us(&wake_time);
 
-		uint32_t die = _random_fp(tdata->random);
-		_random_cdt_op_async(tdata, cdata, stage, adata, die >= read_pct);
+		if (!_async_issue(run, tdata, adata)) {
+			queue_push(run->adata_q, adata);
+			break;
+		}
 
 		uint64_t pause_for =
 			dyn_throttle_pause_for(&tdata->dyn_throttle, start_time);
 		timespec_add_us(&wake_time, pause_for);
 		thr_coordinator_sleep(coord, &wake_time);
 	}
+}
+
+/*
+ * an unthrottled stage: the dispatcher issues the first command of each slot,
+ * and completions issue the rest. A slot comes back to the queue only when
+ * its command failed before sending, which the dispatcher issues again, or
+ * when the stage is over. So the dispatcher looks at the queue once a
+ * millisecond, rather than spinning on it.
+ */
+LOCAL_HELPER void
+_async_dispatch_from_completions(struct async_run_s* run)
+{
+	tdata_t* tdata = run->tdata;
+	struct async_data_s* adata;
+	const struct timespec tick = { 0, 1000000 };
+
+	while (tdata->do_work) {
+		while (tdata->do_work && (adata = queue_pop(run->adata_q)) != NULL) {
+			if (!_async_issue_guarded(run, tdata, adata)) {
+				// a linear stage with no keys left
+				queue_push(run->adata_q, adata);
+				return;
+			}
+		}
+		nanosleep(&tick, NULL);
+	}
+}
+
+/*
+ * pops a slot that the stage's end returns, waiting politely: the commands in
+ * flight complete within their timeouts
+ */
+LOCAL_HELPER struct async_data_s*
+_async_pop_returned(queue_t* adata_q)
+{
+	const struct timespec tick = { 0, 50000 };
+	struct async_data_s* adata;
+
+	while ((adata = queue_pop(adata_q)) == NULL) {
+		nanosleep(&tick, NULL);
+	}
+	return adata;
+}
+
+LOCAL_HELPER void
+_init_loop_tdatas(struct async_run_s* run, uint32_t n_slots)
+{
+	tdata_t* tdata = run->tdata;
+	cdata_t* cdata = run->cdata;
+
+	run->n_loops = as_event_loop_size;
+	run->loop_tdatas = (tdata_t*) cf_malloc(run->n_loops * sizeof(tdata_t));
+	run->pending = (struct async_pending_s*) cf_calloc(run->n_loops,
+			sizeof(struct async_pending_s));
+
+	for (uint32_t i = 0; i < run->n_loops; i++) {
+		tdata_t* t = &run->loop_tdatas[i];
+
+		// shares the stage's records, policies and CDT operations, which
+		// commands only read, but has its own random generator
+		*t = *tdata;
+		if (cdata->seed_set) {
+			seed_as_random(&t->random_state, ~cdata->seed,
+					cdata->transaction_worker_threads + i);
+		}
+		else {
+			as_random_init(&t->random_state);
+		}
+		t->random = &t->random_state;
+
+		run->pending[i].slots = (struct async_data_s**) cf_malloc(n_slots *
+				sizeof(struct async_data_s*));
+	}
+}
+
+LOCAL_HELPER void
+_free_loop_tdatas(struct async_run_s* run)
+{
+	for (uint32_t i = 0; i < run->n_loops; i++) {
+		cf_free(run->pending[i].slots);
+	}
+	cf_free(run->pending);
+	cf_free(run->loop_tdatas);
 }
 
 LOCAL_HELPER void
@@ -2282,7 +2320,34 @@ do_async_workload(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord,
 		return;
 	}
 
+	struct async_run_s run = {
+		.tdata = tdata,
+		.cdata = cdata,
+		.stage = stage,
+		.adata_q = &adata_q,
+		.from_completions = stage->tps == 0,
+		.loop_tdatas = NULL,
+		.n_loops = 0,
+		.pending = NULL,
+		.read_pct = _pct_to_fp(stage->workload.read_pct)
+	};
+	atomic_init(&run.next_key, stage->key_start);
+
+	// the write share is cumulative after the read share. RU and RR write
+	// every command that doesn't read.
+	if (stage->workload.type == WORKLOAD_TYPE_RU ||
+			stage->workload.type == WORKLOAD_TYPE_RR) {
+		run.write_pct = UINT32_MAX;
+	}
+	else {
+		run.write_pct = run.read_pct + _pct_to_fp(stage->workload.write_pct);
+	}
+
 	n_adatas = cdata->async_max_commands;
+	if (run.from_completions) {
+		_init_loop_tdatas(&run, (uint32_t) n_adatas);
+	}
+
 	adatas =
 		(struct async_data_s*) cf_malloc(n_adatas * sizeof(struct async_data_s));
 
@@ -2292,39 +2357,37 @@ do_async_workload(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord,
 
 		adata->cdata = cdata;
 		adata->stage = stage;
+		adata->run = &run;
 		adata->adata_q = &adata_q;
 		adata->ev_loop = NULL;
 
 		queue_push(&adata_q, adata);
 	}
 
-	switch (stage->workload.type) {
-		case WORKLOAD_TYPE_I:
-			linear_writes_async(tdata, cdata, coord, stage, &adata_q);
-			break;
-		case WORKLOAD_TYPE_RU:
-		case WORKLOAD_TYPE_RR:
-			random_read_write_async(tdata, cdata, coord, stage, &adata_q);
-			break;
-		case WORKLOAD_TYPE_RUF:
-			random_read_write_udf_async(tdata, cdata, coord, stage, &adata_q);
-			break;
-		case WORKLOAD_TYPE_D:
-			linear_deletes_async(tdata, cdata, coord, stage, &adata_q);
-			break;
-		case WORKLOAD_TYPE_RUD:
-			random_read_write_delete_async(tdata, cdata, coord, stage, &adata_q);
-			break;
-		case WORKLOAD_TYPE_CDT:
-			random_cdt_async(tdata, cdata, coord, stage, &adata_q);
-			break;
+	// a random stage has no target number of commands, so it is always ready
+	// to be reaped, and tells coord so now. A linear stage tells it once its
+	// commands have completed, below.
+	bool linear = stage->workload.type == WORKLOAD_TYPE_I ||
+		stage->workload.type == WORKLOAD_TYPE_D;
+	if (!linear) {
+		thr_coordinator_complete(coord);
+	}
+
+	if (run.from_completions) {
+		_async_dispatch_from_completions(&run);
+	}
+	else {
+		_async_dispatch_throttled(&run, coord);
 	}
 
 	// wait for all the async calls to finish
 	for (uint32_t i = 0; i < n_adatas; i++) {
-		queue_pop_wait(&adata_q);
+		_async_pop_returned(&adata_q);
 	}
 	queue_free(&adata_q);
+	if (run.from_completions) {
+		_free_loop_tdatas(&run);
+	}
 
 	// a linear stage is done only after every command it issued has completed.
 	// The stage's last stats line prints as soon as coord learns the stage is
