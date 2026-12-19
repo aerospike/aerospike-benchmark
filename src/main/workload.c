@@ -758,14 +758,12 @@ void stages_print(const stages_t* stages)
 				workloads[stage->workload.type]);
 		if (stage->workload.type == WORKLOAD_TYPE_RU ||
 				stage->workload.type == WORKLOAD_TYPE_RR) {
-			printf(",%g%%,%g%%,%g%%\n", stage->workload.read_pct,
-					stage->workload.read_all_pct, stage->workload.write_all_pct);
+			printf(",%g%%\n", stage->workload.read_pct);
 		}
 		else if (stage->workload.type == WORKLOAD_TYPE_RUF ||
 				stage->workload.type == WORKLOAD_TYPE_RUD) {
-			printf(",%g%%,%g%%,%g%%,%g%%\n", stage->workload.read_pct,
-					stage->workload.write_pct, stage->workload.read_all_pct,
-					stage->workload.write_all_pct);
+			printf(",%g%%,%g%%\n", stage->workload.read_pct,
+					stage->workload.write_pct);
 		}
 		else if (stage->workload.type == WORKLOAD_TYPE_CDT) {
 			const char* mode = stage->workload.cdt_mode == CDT_MODE_INCR ? "I" :
@@ -775,6 +773,19 @@ void stages_print(const stages_t* stages)
 		}
 		else {
 			printf("\n");
+		}
+
+		// the shares of reads and writes that use all bins, rather than
+		// read-bins or write-bins, only for a stage that has those. A stage
+		// without reads or without writes leaves its share unset.
+		if (stage->workload.type != WORKLOAD_TYPE_CDT &&
+				workload_contains_reads(&stage->workload)) {
+			printf("  reads-of-all-bins: %g%%\n", stage->workload.read_all_pct);
+		}
+		if (stage->workload.type != WORKLOAD_TYPE_CDT &&
+				workload_contains_writes(&stage->workload)) {
+			printf("  writes-of-all-bins: %g%%\n",
+					stage->workload.write_all_pct);
 		}
 
 		printf( "  stage: %u\n"
