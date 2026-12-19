@@ -3,6 +3,7 @@
 #include <stdio.h>
 
 #include <aerospike/as_msgpack.h>
+#include <aerospike/as_orderedmap.h>
 #include <cyaml/cyaml.h>
 
 #include <citrusleaf/cf_clock.h>
@@ -67,6 +68,42 @@ START_TEST(test_free_after_move)
 	_dbg_obj_spec_assert_valid(&p, &rec, NULL, 0, "test");
 	as_record_destroy(&rec);
 	obj_spec_free(&p);
+}
+END_TEST
+
+/*
+ * a generated map is merged where it's built, so that serializing it, which
+ * the event loops of an async stage do concurrently with the stage's fixed
+ * records, never merges and frees its table. 2000 random keys leave entries
+ * in the hold table unless the map is merged.
+ */
+static void
+assert_map_merged(const as_val* val, uint32_t count)
+{
+	ck_assert_int_eq(as_val_type(val), AS_MAP);
+	const as_orderedmap* map = (const as_orderedmap*) as_map_fromval(val);
+	ck_assert_uint_eq(map->count, count);
+	ck_assert_uint_eq(map->hold_count, 0);
+}
+
+START_TEST(test_generated_maps_are_merged)
+{
+	struct obj_spec_s o;
+	as_record rec;
+
+	ck_assert_int_eq(obj_spec_parse(&o, "{2000*I4:I4}, [{2000*I4:I4}]"), 0);
+	as_record_init(&rec, obj_spec_n_bins(&o));
+	ck_assert_int_eq(obj_spec_populate_bins(&o, &rec, as_random_instance(),
+				"test", NULL, 0, 1.f), 0);
+
+	assert_map_merged((as_val*) rec.bins.entries[0].valuep, 2000);
+
+	const as_val* list = (as_val*) rec.bins.entries[1].valuep;
+	ck_assert_int_eq(as_val_type(list), AS_LIST);
+	assert_map_merged(as_list_get(as_list_fromval((as_val*) list), 0), 2000);
+
+	as_record_destroy(&rec);
+	obj_spec_free(&o);
 }
 END_TEST
 
@@ -1095,6 +1132,7 @@ obj_spec_suite(void)
 	tcase_add_test(tc_memory, test_double_free);
 	tcase_add_test(tc_memory, test_free_after_failed_init);
 	tcase_add_test(tc_memory, test_free_after_move);
+	tcase_add_test(tc_memory, test_generated_maps_are_merged);
 	tcase_add_test(tc_memory, test_shallow_copy);
 	tcase_add_test(tc_memory, test_free_after_shallow_copy);
 	tcase_add_test(tc_memory, test_not_enough_bins);
