@@ -940,7 +940,8 @@ assert_name_parse(const char* flag, char c, size_t len, bool ok)
 		char expected[64];
 
 		ck_assert_int_ne(parse_capture(&args, 3, argv), 0);
-		snprintf(expected, sizeof(expected), "%s: longer than %zu bytes\n",
+		// the limits are int constants, as the messages print them
+		snprintf(expected, sizeof(expected), "%s: longer than %d bytes\n",
 				c == 'n' ? "Invalid namespace" : "Invalid set name",
 				(c == 'n' ? AS_NAMESPACE_MAX_SIZE : AS_SET_MAX_SIZE) - 1);
 		ck_assert_str_eq(err_buf, expected);
