@@ -16,6 +16,7 @@ jobs:
       matrix:
         host: [ ubuntu-24.04, ubuntu-24.04-arm ]
     runs-on: ${{ matrix.host }}
+    timeout-minutes: 45
     permissions:
       contents: read
     steps:
@@ -28,6 +29,14 @@ jobs:
       uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
       with:
         submodules: recursive
+        # the job holds the feature key; leave no token in .git/config, which
+        # the package build container mounts
+        persist-credentials: false
+
+    - name: Set up Python 3.14
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: "3.14"
 
     - name: asbench under a FIPS-mode OpenSSL
       env:

@@ -368,7 +368,9 @@ def test_piped_tls_keyfile_password_with_nul_fails(tmp_path, piped):
 			"byte\n" in out), out
 	assert(rc != 0)
 	assert("Failed to connect" not in out), out
-	assert(not TLS_KEY_FAILED.search(out)), out
+	# wider than TLS_KEY_FAILED: the key is never loaded, with or without a
+	# password
+	assert(not any(s in out.lower() for s in ("private key", "privatekey"))), out
 
 
 def test_piped_password_reads_one_line():
@@ -719,8 +721,8 @@ def test_long_typed_password_fails(length):
 
 
 def test_piped_empty_password_is_read_once():
-	# The empty first line is the password, which is refused, since the client
-	# would connect without logging in. The next line stays unread.
+	# The empty first line is the password. asbench refuses it, since the
+	# client would connect without logging in. The next line stays unread.
 	rc, out, rest = run_with_pipe(["-U", "admin", "-P"], "\n%s\n" % SECRET,
 			gen_bench=False)
 	assert(rc != 0), out
@@ -884,3 +886,32 @@ def test_help_describes_password_sources(block):
 	rc, out = run_no_server(["--help"], gen_bench=False)
 	assert(rc == 0), out
 	assert(block in out), out
+
+
+# An empty user name would leave the client without a user, connecting without
+# logging in, so asbench refuses it before it reads a password or connects.
+@pytest.mark.parametrize("args", [["-U", "", "-P"], ["-U", ""]],
+		ids=["with_password", "alone"])
+def test_empty_user_fails(args):
+	rc, out, rest = run_with_pipe(args, "pw\n", gen_bench=False)
+	assert(rc == 1), out
+	assert("--user: user name is empty\n" in out), out
+	assert("Failed to connect" not in out), out
+	assert(rest == b"pw\n"), rest
+
+
+# The user name and the namespace are checked before a password is read.
+def test_long_user_fails_before_password():
+	rc, out = run_no_server(["-U", "u" * 64, "-P", "env:" + ENV_UNSET],
+			gen_bench=False)
+	assert(rc == 1), out
+	assert("--user: user name is longer than 63 bytes\n" in out), out
+	assert("environment variable" not in out), out
+
+
+def test_long_namespace_fails_before_password():
+	rc, out = run_no_server(["-n", "n" * 32, "-U", "admin", "-P",
+			"env:" + ENV_UNSET], gen_bench=False)
+	assert(rc == 1), out
+	assert("Invalid namespace: longer than 31 bytes\n" in out), out
+	assert("environment variable" not in out), out

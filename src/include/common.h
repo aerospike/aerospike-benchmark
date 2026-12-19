@@ -263,7 +263,9 @@ typedef struct sa_args_s {
  *
  * returns true on success, false on failure. On success, *ptr must be freed
  * with password_free by the caller at some point. Every buffer the password
- * passed through on the way is wiped before it is freed
+ * passed through on the way is wiped before it is freed, by asbench or, for a
+ * secrets: source, by the Secret Agent client (TOOLS-4799), except OpenSSL's
+ * decrypted copy of the agent's reply with OpenSSL 1.1.1 (EL 8).
  */
 bool read_password(const sa_args_t* sa, const char* option, const char* value,
 		size_t max_len, bool first_line, char** ptr);

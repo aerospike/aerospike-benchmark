@@ -17,7 +17,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import types
 import aerospike
 import docker
 import atexit
@@ -68,7 +67,10 @@ WORK_DIRECTORY = "work-%d" % PORT
 LUA_DIRECTORY = WORK_DIRECTORY + "/lua"
 CONTAINER_LABEL = "asbench-integration"
 CONTAINER_OWNER_LABEL = "asbench-integration-pid"
-SERVER_IMAGE = "aerospike/aerospike-server:8.2.0.0"
+# 8.2.0.0, by the digest of its multi-arch index; see src/test/enterprise.py on
+# updating it
+SERVER_IMAGE = ("aerospike/aerospike-server@"
+		"sha256:84999457c37800f711b195f562504710f7150d02134bb0c741563168a8105365")
 CLUSTER_READY_TIMEOUT = 60
 STATE_DIRECTORIES = ["state-%d" % i for i in range(1, N_NODES+1)]
 UDF_DIRECTORIES = ["udf-%d" % i for i in range(1, N_NODES+1)]
@@ -374,7 +376,7 @@ def _start_cluster():
 		init_state_dirs()
 
 		temp_file = absolute_path("aerospike.conf")
-		mount_dir = absolute_path(WORK_DIRECTORY)
+		work_dir = absolute_path(WORK_DIRECTORY)
 
 		first_base = PORT
 		for index in range(1, N_NODES + 1):
@@ -382,7 +384,7 @@ def _start_cluster():
 			conf_file = create_conf_file(temp_file, base,
 					None if index == 1 else (SERVER_IP, first_base),
 					index)
-			cmd = '/usr/bin/asd --foreground --config-file %s --instance %s' % (CONTAINER_DIR + '/' + get_file(conf_file, base=mount_dir), str(index - 1))
+			cmd = '/usr/bin/asd --foreground --config-file %s --instance %s' % (CONTAINER_DIR + '/' + get_file(conf_file, base=work_dir), str(index - 1))
 			print('running in docker: %s' % cmd)
 			container = DOCKER_CLIENT.containers.run(SERVER_IMAGE,
 					command=cmd,
@@ -390,7 +392,7 @@ def _start_cluster():
 						str(base + i) + '/tcp': str(base + i)
 						for i in range(PORTS_PER_NODE)
 					},
-					volumes={ mount_dir: { 'bind': CONTAINER_DIR, 'mode': 'rw' } },
+					volumes={ work_dir: { 'bind': CONTAINER_DIR, 'mode': 'rw' } },
 					labels={ CONTAINER_LABEL: SESSION_ID,
 						CONTAINER_OWNER_LABEL: str(os.getpid()) },
 					tty=True, detach=True, name='%s-%d' % (SESSION_ID, index))
@@ -506,7 +508,12 @@ def reset():
 	INDEXES = []
 
 
-def run_benchmark(args, ip=None, port=PORT, expect_success=True, do_reset=True):
+# the longest asbench run in the tests takes about 15 s; a hung one fails here
+RUN_TIMEOUT = 120
+
+
+def run_benchmark(args, ip=None, port=PORT, expect_success=True, do_reset=True,
+		*, timeout=RUN_TIMEOUT):
 	global SERVER_IP
 
 	start(do_reset=do_reset)
@@ -522,11 +529,12 @@ def run_benchmark(args, ip=None, port=PORT, expect_success=True, do_reset=True):
 	cmd += ["test_target/asbench", "-h", f"{ip}:{port}", "-n", NAMESPACE, "-s", SET] + args
 
 	print("executing:", ' '.join(cmd))
+	# a TimeoutExpired is not caught, so a hang fails the test either way
 	if expect_success:
-		subprocess.check_call(cmd, cwd=directory)
+		subprocess.check_call(cmd, cwd=directory, timeout=timeout)
 	else:
 		try:
-			subprocess.check_call(cmd, cwd=directory)
+			subprocess.check_call(cmd, cwd=directory, timeout=timeout)
 		except subprocess.CalledProcessError:
 			pass
 		else:
@@ -951,7 +959,8 @@ def get_records(key_start, key_end):
 		recs[key] = {name: normalize(v) for name, v in record[2].items()}
 	return recs
 
-def run_benchmark_output(args, ip=None, port=PORT, do_reset=True):
+def run_benchmark_output(args, ip=None, port=PORT, do_reset=True, *,
+		timeout=RUN_TIMEOUT):
 	start(do_reset=do_reset)
 	directory = absolute_path("../../..")
 	if ip is None:
@@ -959,8 +968,13 @@ def run_benchmark_output(args, ip=None, port=PORT, do_reset=True):
 	cmd = ["test_target/asbench", "-h", f"{ip}:{port}", "-n", NAMESPACE, "-s",
 			SET] + args
 	print("executing:", ' '.join(cmd))
-	proc = subprocess.run(cmd, cwd=directory, stdout=subprocess.PIPE,
-			stderr=subprocess.STDOUT, text=True)
+	try:
+		proc = subprocess.run(cmd, cwd=directory, stdout=subprocess.PIPE,
+				stderr=subprocess.STDOUT, text=True, timeout=timeout)
+	except subprocess.TimeoutExpired as e:
+		# pytest shows only the exception's message; e.output is bytes or None
+		print((e.output or b"").decode(errors="replace"))
+		raise
 	print(proc.stdout)
 	return proc.returncode, proc.stdout
 
@@ -970,6 +984,7 @@ def _stats(kind):
 
 READ_STATS = _stats("read")
 WRITE_STATS = _stats("write")
+UDF_STATS = _stats("udf")
 
 
 def _totals(stats, out):
@@ -983,7 +998,9 @@ def _totals(stats, out):
 def read_totals(out):
 	"""
 	The read hits, misses, timeouts and errors that asbench's periodic stats
-	lines in out add up to.
+	lines in out add up to. The lines give per-second rates, each over its
+	measured period, so each line but the last can be off by one from the
+	count it covers.
 	"""
 	return _totals(READ_STATS, out)
 
@@ -993,6 +1010,20 @@ def write_totals(out):
 	The same for writes, which include deletes.
 	"""
 	return _totals(WRITE_STATS, out)
+
+
+def udf_totals(out):
+	"""
+	The same for UDF calls.
+	"""
+	return _totals(UDF_STATS, out)
+
+
+def stats_lines(stats, out):
+	"""
+	The number of stats lines in out with a part that stats matches.
+	"""
+	return len(stats.findall(out))
 
 
 def create_index(kind, bin_name, index_name, index_type=None):
@@ -1047,3 +1078,51 @@ for _sig in g_orig_handlers:
 # shut down the aerospike cluster when the tests are over
 atexit.register(stop_silent)
 
+
+def secret_in_memory(pid, secret):
+	"""
+	The writable mappings of process pid that hold secret's bytes, as lines of
+	/proc/<pid>/maps: its heap, its anonymous mappings, its stacks and the data
+	of everything it has loaded. Linux only. Reading another process's memory
+	needs ptrace access to it, which a parent has to its child.
+	"""
+	found = []
+	with open("/proc/%d/maps" % pid) as maps, \
+			open("/proc/%d/mem" % pid, "rb", 0) as mem:
+		for line in maps:
+			fields = line.split()
+			if not fields[1].startswith("rw"):
+				continue
+			start, end = (int(a, 16) for a in fields[0].split("-"))
+			try:
+				mem.seek(start)
+				data = mem.read(end - start)
+			except (OSError, ValueError, OverflowError):
+				continue
+			if secret in data:
+				found.append(line.strip())
+	return found
+
+
+def scan_while_running(cmd, secret, after=2.5):
+	"""
+	Runs cmd, a timed asbench run with no secret on its command line or in its
+	environment, looks for secret in its memory after seconds, then lets it
+	finish. Returns the mappings that held secret, the exit code and the
+	output.
+	"""
+	proc = subprocess.Popen(cmd, cwd=absolute_path("../../.."),
+			stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+			stderr=subprocess.STDOUT, text=True,
+			env={"PATH": os.environ.get("PATH", "")})
+	try:
+		time.sleep(after)
+		assert proc.poll() is None, "asbench ended before the scan:\n" + \
+				proc.communicate(timeout=30)[0]
+		found = secret_in_memory(proc.pid, secret.encode())
+		out = proc.communicate(timeout=RUN_TIMEOUT)[0]
+	finally:
+		if proc.poll() is None:
+			proc.kill()
+			proc.wait()
+	return found, proc.returncode, out

@@ -15,17 +15,11 @@ jobs:
   build:
     strategy:
       matrix:
-        os: [macos-15-intel, macos-26-intel, macos-15, macos-26]
+        # ARM64 only: the C client dropped Intel Macs in 7.6.0
+        os: [macos-15, macos-26]
         # ev-lib: ["", libev, libuv, libevent]
         ev-lib: [libuv]
         include:
-          # x86_64 native builds
-          - os: macos-15-intel
-            openssl-path: /usr/local/opt/openssl@3
-            ev-path: /usr/local
-          - os: macos-26-intel
-            openssl-path: /usr/local/opt/openssl@3
-            ev-path: /usr/local
           # ARM64 native builds
           - os: macos-15
             openssl-path: /opt/homebrew/opt/openssl@3
@@ -60,9 +54,8 @@ jobs:
       id: system-info
     - name: Install dependencies from brew
       run: |
-        # libuv and libevent already installed. No automake: nothing in the
-        # build uses it, and on the Intel runners Homebrew has no bottle for it,
-        # so it builds it from source and fails whenever ftp.gnu.org times out.
+        # libuv and libevent are already installed.
+        # No automake: nothing in the build uses it.
         brew install libev openssl@3
       # this will checkout the whole tools repo when run from aerospike-tools, but we will
       # just cd into the correct directory calculated from working-dir

@@ -68,6 +68,11 @@ struct consumer_state_s {
 
 	// how many lists and maps enclose this one, counting itself
 	uint32_t depth;
+
+	// how many bin_specs of the last element in list_builder are initialized,
+	// and so freed by _destroy_consumer_states: 0 or 1 for a list element, 0 to
+	// 2 for a map's key/value pair (the key, then the value)
+	uint8_t n_last_init;
 };
 
 
@@ -81,6 +86,7 @@ LOCAL_HELPER void bin_spec_free(struct bin_spec_s* bin_spec);
 LOCAL_HELPER bool _consumer_state_map_repeat_const_key(struct consumer_state_s* state,
 		const struct bin_spec_s* bin_spec);
 LOCAL_HELPER void _destroy_consumer_states(struct consumer_state_s* state);
+LOCAL_HELPER void _last_initialized(struct consumer_state_s* state);
 LOCAL_HELPER int _parse_bin_types(as_vector* bin_specs, as_vector* bin_names,
 		uint32_t* n_bins, const char* const obj_spec_str);
 LOCAL_HELPER bool _bin_spec_has_gen(const struct bin_spec_s* bin_spec);
@@ -378,9 +384,8 @@ obj_spec_parse(struct obj_spec_s* base_obj, const char* obj_spec_str)
 		base_obj->valid = false;
 	}
 
-	// on failure _parse_bin_types has destroyed bin_specs with the rest of its
-	// state: destroying it again freed its buffer twice once it had outgrown
-	// the stack, so any parse error in a spec of more than 8 bins aborted
+	// on failure _parse_bin_types has already destroyed bin_specs with the
+	// rest of its state
 	if (!err) {
 		as_vector_destroy(&bin_specs);
 	}
@@ -952,53 +957,36 @@ _destroy_consumer_states(struct consumer_state_s* state)
 	as_vector* list_builder;
 
 	while (state != NULL) {
+		list_builder = state->list_builder;
+
 		switch (state->type) {
 			case CONSUMER_TYPE_LIST:
-				// go through everything in list_builder that has, so far, been
-				// fully initialized
-				list_builder = state->list_builder;
-				for (uint32_t i = 0;
-						(int32_t) i < (int32_t) (list_builder->size - 1); i++) {
-					// since all bin_spec objects but the last have been fully
-					// initialized, we can call free on each
-					bin_spec_free(
-							(struct bin_spec_s*) as_vector_get(list_builder, i));
+				// every element but the last is initialized, and the last as far
+				// as n_last_init says
+				for (uint32_t i = 0; i < list_builder->size; i++) {
+					if (i + 1 < list_builder->size || state->n_last_init != 0) {
+						bin_spec_free(
+								(struct bin_spec_s*) as_vector_get(list_builder, i));
+					}
 				}
-				// the last bin_spec is guaranteed to not be initialized yet,
-				// so ignore it
 				as_vector_destroy(list_builder);
 				break;
 			case CONSUMER_TYPE_MAP:
-				// free the key/value if they've been initialized
-				list_builder = state->list_builder;
-				if (list_builder->size == 0) {
-					as_vector_destroy(list_builder);
-					break;
-				}
-
-				for (uint32_t i = 0; i < list_builder->size - 1; i++) {
+				// every pair but the last is initialized, and the last as far as
+				// n_last_init says: its key, then its value
+				for (uint32_t i = 0; i < list_builder->size; i++) {
 					struct bin_spec_kv_pair_s* kv_pair =
 						(struct bin_spec_kv_pair_s*) as_vector_get(list_builder, i);
-					bin_spec_free(&kv_pair->key);
-					bin_spec_free(&kv_pair->val);
-				}
-				// the last element is a special case, since which elements have
-				// been initialized depends on the state
-				struct bin_spec_kv_pair_s* kv_pair =
-					(struct bin_spec_kv_pair_s*)
-					as_vector_get(list_builder, list_builder->size - 1);
-				switch (state->state) {
-					case MAP_DONE:
-						bin_spec_free(&kv_pair->val);
-						// fall through to free key too
-					case MAP_VAL:
-						bin_spec_free(&kv_pair->key);
-					case MAP_KEY:
-						break;
-					default:
-						__builtin_unreachable();
-				}
+					uint8_t n_init = i + 1 < list_builder->size ?
+						2 : state->n_last_init;
 
+					if (n_init >= 1) {
+						bin_spec_free(&kv_pair->key);
+					}
+					if (n_init == 2) {
+						bin_spec_free(&kv_pair->val);
+					}
+				}
 				as_vector_destroy(list_builder);
 				break;
 			default:
@@ -1011,6 +999,22 @@ _destroy_consumer_states(struct consumer_state_s* state)
 			cf_free(state);
 		}
 		state = parent;
+	}
+}
+
+/*
+ * to be called once the bin_spec being built in state's last element is
+ * initialized, so that _destroy_consumer_states frees it: a list element, or
+ * a map pair's key (at MAP_KEY) or value (at MAP_VAL)
+ */
+LOCAL_HELPER void
+_last_initialized(struct consumer_state_s* state)
+{
+	if (state->type == CONSUMER_TYPE_LIST) {
+		state->n_last_init = 1;
+	}
+	else {
+		state->n_last_init = state->state == MAP_KEY ? 1 : 2;
 	}
 }
 
@@ -1065,6 +1069,8 @@ _parse_bin_types(as_vector* bin_specs, as_vector* bin_names, uint32_t* n_bins,
 
 	begin_state.delimiter = '\0';
 	begin_state.type = CONSUMER_TYPE_LIST;
+	// unused for a list, but read alongside type
+	begin_state.state = 0;
 	// never allow the top-level bin_spec to be reduced to a const_list
 	begin_state.is_const = false;
 	begin_state.bin_spec = NULL;
@@ -1072,6 +1078,7 @@ _parse_bin_types(as_vector* bin_specs, as_vector* bin_names, uint32_t* n_bins,
 	begin_state.list_builder = bin_specs;
 	begin_state.list_len = 0;
 	begin_state.depth = 0;
+	begin_state.n_last_init = 0;
 
 	state = &begin_state;
 	str = obj_spec_str;
@@ -1085,13 +1092,7 @@ _parse_bin_types(as_vector* bin_specs, as_vector* bin_names, uint32_t* n_bins,
 		delim = state->delimiter;
 		type = state->type;
 
-		// this variable will be initialized when reading a map, but we always
-		// start with a list so it will technically be uninitialized first
-		// time around, which gcc will complain about
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wuninitialized"
 		map_state = state->state;
-#pragma GCC diagnostic pop
 
 		if (*str == delim) {
 			// we are finished parsing this collection, commit results back to
@@ -1151,15 +1152,6 @@ _parse_bin_types(as_vector* bin_specs, as_vector* bin_names, uint32_t* n_bins,
 									_print_parse_error("Dangling ',' at end of map "
 											"declaration",
 											obj_spec_str, str);
-									// the last pair is complete, but at MAP_KEY
-									// _destroy_consumer_states takes it for
-									// one just reserved, so free it here
-									struct bin_spec_kv_pair_s* kv_pair =
-										(struct bin_spec_kv_pair_s*)
-										as_vector_get(state->list_builder,
-												state->list_builder->size - 1);
-									bin_spec_free(&kv_pair->key);
-									bin_spec_free(&kv_pair->val);
 									_destroy_consumer_states(state);
 									return -1;
 								}
@@ -1210,6 +1202,8 @@ _parse_bin_types(as_vector* bin_specs, as_vector* bin_names, uint32_t* n_bins,
 			if (new_state != NULL) {
 				// update the parent's const status with this bin_spec's
 				new_state->is_const = state->is_const && new_state->is_const;
+				// the collection now fills the parent's element
+				_last_initialized(new_state);
 				cf_free(state);
 
 				delim = new_state->delimiter;
@@ -1231,6 +1225,7 @@ _parse_bin_types(as_vector* bin_specs, as_vector* bin_names, uint32_t* n_bins,
 			switch (type) {
 				case CONSUMER_TYPE_LIST: {
 					bin_spec = (struct bin_spec_s*) as_vector_reserve(list_builder);
+					state->n_last_init = 0;
 					break;
 				}
 				case CONSUMER_TYPE_MAP: {
@@ -1241,6 +1236,7 @@ _parse_bin_types(as_vector* bin_specs, as_vector* bin_names, uint32_t* n_bins,
 							// slot in the list
 							kv_pair = (struct bin_spec_kv_pair_s*)
 								as_vector_reserve(list_builder);
+							state->n_last_init = 0;
 							bin_spec = &kv_pair->key;
 							break;
 						case MAP_VAL:
@@ -1487,12 +1483,15 @@ _parse_bin_types(as_vector* bin_specs, as_vector* bin_names, uint32_t* n_bins,
 						(struct consumer_state_s*) cf_malloc(sizeof(struct consumer_state_s));
 					list_state->delimiter = ']';
 					list_state->type = CONSUMER_TYPE_LIST;
+					// unused for a list, but read alongside type
+					list_state->state = 0;
 					list_state->is_const = true;
 					list_state->bin_spec = bin_spec;
 					list_state->parent = state;
 					list_state->list_builder = list_builder;
 					list_state->list_len = 0;
 					list_state->depth = state->depth + 1;
+					list_state->n_last_init = 0;
 
 					str++;
 					state = list_state;
@@ -1514,6 +1513,7 @@ _parse_bin_types(as_vector* bin_specs, as_vector* bin_names, uint32_t* n_bins,
 						return -1;
 					}
 					bin_spec->type = BIN_SPEC_TYPE_GEN;
+					_last_initialized(state);
 
 					if (type == CONSUMER_TYPE_MAP && map_state == MAP_KEY) {
 						uint8_t out_type = synth_spec_out_type(&bin_spec->gen);
@@ -1521,7 +1521,6 @@ _parse_bin_types(as_vector* bin_specs, as_vector* bin_names, uint32_t* n_bins,
 						if (out_type != SYNTH_OUT_STR && out_type != SYNTH_OUT_INT) {
 							_print_parse_error("Map key generator must produce a "
 									"string or an integer", obj_spec_str, str);
-							bin_spec_free(bin_spec);
 							_destroy_consumer_states(state);
 							return -1;
 						}
@@ -1532,7 +1531,6 @@ _parse_bin_types(as_vector* bin_specs, as_vector* bin_names, uint32_t* n_bins,
 									" unique map keys",
 									synth_kind_name(bin_spec->gen.kind), card, mult);
 							_print_parse_error(msg, obj_spec_str, str);
-							bin_spec_free(bin_spec);
 							_destroy_consumer_states(state);
 							return -1;
 						}
@@ -1570,6 +1568,7 @@ _parse_bin_types(as_vector* bin_specs, as_vector* bin_names, uint32_t* n_bins,
 					map_state->list_builder = list_builder;
 					map_state->list_len = 0;
 					map_state->depth = state->depth + 1;
+					map_state->n_last_init = 0;
 
 					str++;
 					state = map_state;
@@ -1587,16 +1586,13 @@ _parse_bin_types(as_vector* bin_specs, as_vector* bin_names, uint32_t* n_bins,
 						_destroy_consumer_states(state);
 						return -1;
 					}
+					_last_initialized(state);
 					if (type == CONSUMER_TYPE_MAP &&
 							map_state == MAP_KEY) {
 						if (mult != 1) {
 							_print_parse_error("Map key cannot be a constant value "
 									"if it has a multiplier > 1",
 									obj_spec_str, prev_str);
-							// since the bin_spec was already parsed by
-							// _parse_const_val, destroy it before freeing
-							// everything else
-							bin_spec_free(bin_spec);
 							_destroy_consumer_states(state);
 							return -1;
 						}
@@ -1607,7 +1603,6 @@ _parse_bin_types(as_vector* bin_specs, as_vector* bin_names, uint32_t* n_bins,
 						if (_consumer_state_map_repeat_const_key(state, bin_spec)) {
 							_print_parse_error("Key value is used more than once\n",
 									obj_spec_str, prev_str);
-							bin_spec_free(bin_spec);
 							_destroy_consumer_states(state);
 							return -1;
 						}
@@ -1622,19 +1617,16 @@ _parse_bin_types(as_vector* bin_specs, as_vector* bin_names, uint32_t* n_bins,
 			// update is_const to false if we came across a variable bin,
 			// otherwise leave it unchanged
 			state->is_const = is_const && state->is_const;
+			_last_initialized(state);
 		}
 
 		switch (type) {
 			case CONSUMER_TYPE_LIST:
-				// bin_spec is complete now, but _destroy_consumer_states skips
-				// the last element of a list as one just reserved, so each
-				// error below frees it first
 				state->list_len += bin_spec->n_repeats;
 				// check for overflow
 				if (state->list_len < bin_spec->n_repeats) {
 					_print_parse_error("Too many elements in a list (> 2**32)",
 							obj_spec_str, str);
-					bin_spec_free(bin_spec);
 					_destroy_consumer_states(state);
 					return -1;
 				}
@@ -1655,7 +1647,6 @@ _parse_bin_types(as_vector* bin_specs, as_vector* bin_names, uint32_t* n_bins,
 								"Dangling ',' after the last bin specifier" :
 								"Dangling ',' at end of list declaration",
 								obj_spec_str, str);
-						bin_spec_free(bin_spec);
 						_destroy_consumer_states(state);
 						return -1;
 					}
@@ -1669,7 +1660,6 @@ _parse_bin_types(as_vector* bin_specs, as_vector* bin_names, uint32_t* n_bins,
 					if (*str != delim) {
 						_print_parse_error("Expect ',' separating bin specifiers in a list",
 								obj_spec_str, str);
-						bin_spec_free(bin_spec);
 						_destroy_consumer_states(state);
 						return -1;
 					}

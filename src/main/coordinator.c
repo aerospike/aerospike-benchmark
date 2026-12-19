@@ -334,12 +334,13 @@ clear_cdata_counts(cdata_t* cdata)
 
 /*
  * The number of keys past the end of its key range that a linear I or D stage
- * writes or deletes. Sync, each worker thread takes an even share of the range,
- * as _calculate_subrange() in transaction.c divides it, and works through its
- * share in whole batches. A share that isn't a multiple of the batch size runs
- * over into the next thread's share, which adds no records, except for the
- * last thread's, which runs past the range. Async, one thread works through
- * the whole range.
+ * writes or deletes. In a sync stage, each worker thread takes an even share of
+ * the range, as _calculate_subrange() in transaction.c divides it, and works
+ * through its share in whole batches. When a share isn't a multiple of the
+ * batch size, its last batch runs on into later threads' shares, which adds no
+ * records, and may run past the range. The last thread's last batch reaches
+ * farthest, so its overrun is the count. In an async stage, one thread works
+ * through the whole range.
  */
 LOCAL_HELPER uint64_t
 _keys_past_range(uint64_t n_keys, uint32_t batch_size, uint32_t n_threads,

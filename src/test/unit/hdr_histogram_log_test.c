@@ -191,6 +191,7 @@ START_TEST(test_encode_and_decode_empty)
 
 	ck_assert(memcmp(buffer, decoded, len) == 0);
 
+	free(buffer);
 	free(decoded);
 	free(encoded);
 }
@@ -217,7 +218,8 @@ START_TEST(test_encode_and_decode_compressed)
 
 	compare_histogram(expected, actual);
 
-	free(actual);
+	free(buffer);
+	hdr_close(actual);
 }
 END_TEST
 
@@ -242,7 +244,8 @@ START_TEST(test_encode_and_decode_compressed2)
 
 	compare_histogram(expected, actual);
 
-	free(actual);
+	free(buffer);
+	hdr_close(actual);
 }
 END_TEST
 
@@ -263,6 +266,7 @@ START_TEST(test_bounds_check_on_decode)
 	rc = hdr_decode_compressed(buffer, len - 1, &actual);
 	ck_assert_msg(rc == EINVAL, "Should have be invalid");
 	ck_assert_msg(actual == NULL, "Should not have built histogram");
+	free(buffer);
 }
 END_TEST
 
@@ -289,6 +293,7 @@ START_TEST(test_encode_and_decode_base64)
 
 	ck_assert_msg(memcmp(buffer, decoded, len) == 0, "Should be same");
 
+	free(buffer);
 	free(decoded);
 	free(encoded);
 }
@@ -323,8 +328,9 @@ START_TEST(test_encode_and_decode_compressed_large)
 
 	compare_histogram(expected, actual);
 
-	free(expected);
-	free(actual);
+	free(buffer);
+	hdr_close(expected);
+	hdr_close(actual);
 }
 END_TEST
 
@@ -399,12 +405,14 @@ static void assert_base64_decode(const char* base64_encoded, const char* expecte
 	size_t encoded_len = strlen(base64_encoded);
 	size_t output_len = (encoded_len / 4) * 3;
 
-	uint8_t* output = calloc(sizeof(uint8_t), output_len);
+	// one more byte, zeroed, ends the decoded string for the comparison
+	uint8_t* output = calloc(sizeof(uint8_t), output_len + 1);
 
 	int result = hdr_base64_decode(base64_encoded, encoded_len, output, output_len);
 
 	ck_assert(result == 0);
 	ck_assert_str_eq(expected, (char*)output);
+	free(output);
 }
 
 START_TEST(base64_decode_decodes_strings_without_padding)
@@ -530,6 +538,8 @@ START_TEST(writes_and_reads_log)
 	rc = hdr_log_read(&reader, log_file, &read_cor_histogram, NULL, NULL);
 	ck_assert_msg(rc == EOF, "No EOF at end of file");
 
+	hdr_close(read_cor_histogram);
+	hdr_close(read_raw_histogram);
 	fclose(log_file);
 	remove(file_name);
 }
@@ -666,6 +676,9 @@ START_TEST(test_string_encode_decode)
 			"Failed to decode histogram data");
 	compare_histogram(histogram, hdr_new);
 	ck_assert_float_eq_tol(hdr_mean(histogram), hdr_mean(hdr_new), 0.001);
+	hdr_close(histogram);
+	hdr_close(hdr_new);
+	free(data);
 }
 END_TEST
 
@@ -692,6 +705,9 @@ START_TEST(test_string_encode_decode_2)
 			"Failed to decode histogram data");
 	compare_histogram(histogram, hdr_new);
 	ck_assert_float_eq_tol(hdr_mean(histogram), hdr_mean(hdr_new), 0.001);
+	hdr_close(histogram);
+	hdr_close(hdr_new);
+	free(data);
 }
 END_TEST
 
@@ -742,6 +758,7 @@ START_TEST(decode_v1_log)
 			"Seconds wrong");
 	ck_assert_msg(285000000 == reader.start_timestamp.tv_nsec,
 			"Nanoseconds wrong");
+	hdr_close(accum);
 }
 END_TEST
 
@@ -791,6 +808,7 @@ START_TEST(decode_v2_log)
 			"Seconds wrong");
 	ck_assert_msg(474000000 == reader.start_timestamp.tv_nsec,
 			"Nanoseconds wrong");
+	hdr_close(accum);
 }
 END_TEST
 
@@ -844,6 +862,7 @@ START_TEST(decode_v3_log)
 			"Seconds wrong");
 	ck_assert_msg(474000000 == reader.start_timestamp.tv_nsec,
 			"Nanoseconds wrong");
+	hdr_close(accum);
 }
 END_TEST
 
@@ -931,6 +950,7 @@ START_TEST(decode_v0_log)
 			"Seconds wrong");
 	ck_assert_msg(225000000 == reader.start_timestamp.tv_nsec,
 			"Nanoseconds wrong");
+	hdr_close(accum);
 }
 END_TEST
 

@@ -5,8 +5,8 @@ import lib
 
 # --max-error-rate and --error-rate-window set the C client's circuit breaker.
 # From C client 7.1.0 the client resets a max_error_rate/error_rate_window
-# ratio outside 1..100 to 100/1 and logs this warning, which asbench's old
-# default of 0/1 printed on every run.
+# ratio outside 1..100 to 100/1 and logs this warning. asbench refuses such a
+# ratio, so the warning never appears.
 WARNING = "Invalid circuit breaker"
 RUN = ["--duration", "0", "--workload", "RU"]
 

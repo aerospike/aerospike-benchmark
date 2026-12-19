@@ -48,10 +48,14 @@ struct async_data_s {
 		delete_op,
 		udf_op
 	} op;
-
-	// whether the command in flight is a batch, which leaves key unset
-	bool batch;
 };
+
+// the kind of command an async listener completes, which its -d label names
+typedef enum {
+	ASYNC_SINGLE,
+	ASYNC_BATCH,
+	ASYNC_CDT
+} async_kind_t;
 
 
 //==========================================================
@@ -69,7 +73,7 @@ LOCAL_HELPER void _record_udf(cdata_t* cdata, uint64_t dt_us);
 
 // Read/Write singular/batch synchronous operations
 LOCAL_HELPER int _write_record_sync(tdata_t* tdata, cdata_t* cdata,
-		thr_coord_t* coord, as_key* key, as_record* rec);
+		thr_coord_t* coord, as_key* key, as_record* rec, bool is_delete);
 LOCAL_HELPER int _read_record_sync(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord,
 		const stage_t* stage, as_key* key);
 LOCAL_HELPER int _batch_read_record_sync(tdata_t* tdata, cdata_t* cdata,
@@ -77,7 +81,7 @@ LOCAL_HELPER int _batch_read_record_sync(tdata_t* tdata, cdata_t* cdata,
 LOCAL_HELPER int _apply_udf_sync(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord,
 		const stage_t* stage, as_key* key);
 LOCAL_HELPER int _batch_write_record_sync(tdata_t* tdata, cdata_t* cdata,
-		thr_coord_t* coord, as_batch_records* records);
+		thr_coord_t* coord, as_batch_records* records, bool is_delete);
 
 // Read/Write singular/batch asynchronous operations
 LOCAL_HELPER int _write_record_async(as_key* key, as_record* rec,
@@ -148,8 +152,11 @@ LOCAL_HELPER void random_delete_async(tdata_t* tdata, cdata_t* cdata,
 		thr_coord_t* coord, const stage_t* stage, struct async_data_s* adata);
 
 // Asynchronous workload methods
+LOCAL_HELPER void _async_count_failure(cdata_t* cdata, int op, bool timeout);
+LOCAL_HELPER void _async_log_error(const struct async_data_s* adata,
+		const as_error* err, async_kind_t kind);
 LOCAL_HELPER void _async_listener(as_error* err, void* udata,
-		as_event_loop* event_loop);
+		as_event_loop* event_loop, async_kind_t kind);
 LOCAL_HELPER void _async_read_listener(as_error* err, as_record* rec, void* udata,
 		as_event_loop* event_loop);
 LOCAL_HELPER void _async_write_listener(as_error* err, void* udata,
@@ -159,6 +166,8 @@ LOCAL_HELPER void _async_batch_read_listener(as_error* err,
 LOCAL_HELPER void _async_batch_write_listener(as_error* err, as_batch_read_records* records,
 		void* udata, as_event_loop* event_loop);
 LOCAL_HELPER void _async_val_listener(as_error* err, as_val* val, void* udata,
+		as_event_loop* event_loop);
+LOCAL_HELPER void _async_cdt_listener(as_error* err, as_record* rec, void* udata,
 		as_event_loop* event_loop);
 LOCAL_HELPER struct async_data_s* queue_pop_wait(queue_t* adata_q);
 LOCAL_HELPER void linear_writes_async(tdata_t* tdata, cdata_t* cdata,
@@ -314,7 +323,7 @@ _record_udf(cdata_t* cdata, uint64_t dt_us)
 
 LOCAL_HELPER int
 _write_record_sync(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord,
-		as_key* key, as_record* rec)
+		as_key* key, as_record* rec, bool is_delete)
 {
 	as_status status;
 	as_error err;
@@ -331,8 +340,9 @@ _write_record_sync(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord,
 
 	// Handle error conditions.
 	if (status == AEROSPIKE_ERR_RECORD_NOT_FOUND) {
-		// writes replace or create, so only a delete (a write that removes
-		// every bin) finds no record: a miss, as for a read, not an error
+		// writes create a missing record (exists is IGNORE or
+		// CREATE_OR_REPLACE), so only a delete, a write of nil bins, finds no
+		// record. That is a miss, as for a read, not an error.
 		cdata->write_miss_count++;
 	}
 	else if (status == AEROSPIKE_ERR_TIMEOUT) {
@@ -342,8 +352,8 @@ _write_record_sync(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord,
 		cdata->write_error_count++;
 
 		if (cdata->debug) {
-			blog_error("Write error: ns=%s set=%s key=%" PRId64 " code=%d "
-					"message=%s\n",
+			blog_error("%s error: ns=%s set=%s key=%" PRId64 " code=%d "
+					"message=%s\n", is_delete ? "Delete" : "Write",
 					cdata->namespace, cdata->set, key->value.integer.value,
 					status, err.message);
 		}
@@ -354,7 +364,7 @@ _write_record_sync(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord,
 
 LOCAL_HELPER int
 _batch_write_record_sync(tdata_t* tdata, cdata_t* cdata,
-		thr_coord_t* coord, as_batch_records* records)
+		thr_coord_t* coord, as_batch_records* records, bool is_delete)
 {
 	as_status status;
 	as_error err;
@@ -378,8 +388,8 @@ _batch_write_record_sync(tdata_t* tdata, cdata_t* cdata,
 		cdata->write_error_count++;
 
 		if (cdata->debug) {
-			blog_error("Batch write error: ns=%s set=%s code=%d "
-					"message=%s\n",
+			blog_error("Batch %s error: ns=%s set=%s code=%d "
+					"message=%s\n", is_delete ? "delete" : "write",
 					cdata->namespace, cdata->set, status, err.message);
 		}
 	}
@@ -483,12 +493,14 @@ _apply_udf_sync(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord,
 	as_status status;
 	as_error err;
 	uint64_t start, end;
-	as_val* val;
+	// the client sets val only when the apply gets a reply
+	as_val* val = NULL;
 
 	as_list* args;
 	if (stage->random) {
-		val = obj_spec_gen_value(&stage->udf_fn_args, tdata->random, NULL, 0);
-		args = as_list_fromval(val);
+		as_val* args_val = obj_spec_gen_value(&stage->udf_fn_args, tdata->random,
+				NULL, 0);
+		args = as_list_fromval(args_val);
 		assert(args != NULL);
 	}
 	else {
@@ -545,7 +557,6 @@ _write_record_async(as_key* key, as_record* rec, struct async_data_s* adata,
 	as_status status;
 	as_error err;
 
-	adata->batch = false;
 	adata->start_time = cf_getus();
 	status = aerospike_key_put_async(&cdata->client, &err, &tdata->policies.write,
 			key, rec, _async_write_listener, adata, adata->ev_loop, NULL);
@@ -565,7 +576,6 @@ _batch_write_record_async(as_batch_records* keys, struct async_data_s* adata,
 	as_status status;
 	as_error err;
 
-	adata->batch = true;
 	adata->start_time = cf_getus();
 	status = aerospike_batch_write_async(&cdata->client, &err,
 			&tdata->policies.batch, keys, _async_batch_write_listener, adata,
@@ -586,7 +596,6 @@ _read_record_async(as_key* key, struct async_data_s* adata, tdata_t* tdata,
 	as_status status;
 	as_error err;
 
-	adata->batch = false;
 	if (stage->read_bins) {
 		adata->start_time = cf_getus();
 		status = aerospike_key_select_async(&cdata->client, &err,
@@ -615,7 +624,6 @@ _batch_read_record_async(as_batch_read_records* keys, struct async_data_s* adata
 	as_status status;
 	as_error err;
 
-	adata->batch = true;
 	adata->start_time = cf_getus();
 	status = aerospike_batch_read_async(&cdata->client, &err,
 			&tdata->policies.batch, keys, _async_batch_read_listener, adata,
@@ -646,7 +654,6 @@ _apply_udf_async(as_key* key, struct async_data_s* adata, tdata_t* tdata,
 		args = tdata->fixed_udf_fn_args;
 	}
 
-	adata->batch = false;
 	adata->start_time = cf_getus();
 	status = aerospike_key_apply_async(&cdata->client, &err, &tdata->policies.apply,
 			key, stage->udf_package_name, stage->udf_fn_name, args,
@@ -989,7 +996,7 @@ random_write(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord,
 		rec = _gen_record(key_val, cdata, tdata, stage);
 
 		// write this record to the database
-		_write_record_sync(tdata, cdata, coord, &key, rec);
+		_write_record_sync(tdata, cdata, coord, &key, rec, false);
 
 		_destroy_record(rec, stage);
 		as_key_destroy(&key);
@@ -998,7 +1005,7 @@ random_write(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord,
 		as_batch_records* batch;
 
 		batch = _gen_batch_writes_random_keys(cdata, tdata, stage);
-		_batch_write_record_sync(tdata, cdata, coord, batch);
+		_batch_write_record_sync(tdata, cdata, coord, batch, false);
 
 		for (uint32_t i = 0; i < batch->list.size; i++) {
 			as_batch_write_record* r = as_vector_get(&batch->list, i);
@@ -1039,7 +1046,7 @@ random_delete(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord,
 		rec = _gen_nil_record(tdata);
 
 		// write this record to the database
-		_write_record_sync(tdata, cdata, coord, &key, rec);
+		_write_record_sync(tdata, cdata, coord, &key, rec, true);
 
 		// don't destroy delete records
 		as_key_destroy(&key);
@@ -1048,7 +1055,7 @@ random_delete(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord,
 		as_batch_records* batch;
 
 		batch = _gen_batch_deletes_random_keys(cdata, tdata, stage);
-		_batch_write_record_sync(tdata, cdata, coord, batch);
+		_batch_write_record_sync(tdata, cdata, coord, batch, true);
 
 		for (uint32_t i = 0; i < batch->list.size; i++) {
 			as_batch_write_record* r = as_vector_get(&batch->list, i);
@@ -1093,7 +1100,7 @@ linear_writes(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord,
 			rec = _gen_record(key_val, cdata, tdata, stage);
 
 			// write this record to the database
-			_write_record_sync(tdata, cdata, coord, &key, rec);
+			_write_record_sync(tdata, cdata, coord, &key, rec, false);
 
 			_destroy_record(rec, stage);
 			as_key_destroy(&key);
@@ -1103,7 +1110,7 @@ linear_writes(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord,
 			as_batch_records* batch;
 
 			batch = _gen_batch_writes_sequential_keys(cdata, tdata, stage, key_val);
-			_batch_write_record_sync(tdata, cdata, coord, batch);
+			_batch_write_record_sync(tdata, cdata, coord, batch, false);
 			key_val += stage->batch_write_size;
 
 			for (uint32_t i = 0; i < batch->list.size; i++) {
@@ -1200,9 +1207,9 @@ linear_deletes(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord,
 			rec = _gen_nil_record(tdata);
 
 			// delete this record from the database
-			_write_record_sync(tdata, cdata, coord, &key, rec);
+			_write_record_sync(tdata, cdata, coord, &key, rec, true);
 
-			_destroy_record(rec, stage);
+			// don't destroy delete records
 			as_key_destroy(&key);
 
 			key_val++;
@@ -1211,7 +1218,7 @@ linear_deletes(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord,
 			as_batch_records* batch;
 
 			batch = _gen_batch_deletes_sequential_keys(cdata, tdata, stage, key_val);
-			_batch_write_record_sync(tdata, cdata, coord, batch);
+			_batch_write_record_sync(tdata, cdata, coord, batch, true);
 			key_val += stage->batch_delete_size;
 
 			for (uint32_t i = 0; i < batch->list.size; i++) {
@@ -1341,8 +1348,8 @@ LOCAL_HELPER void
 random_delete_async(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord,
 		const stage_t* stage, struct async_data_s* adata)
 {
-	// counted as a write, as linear deletes are; set here for the batch branch
-	// too, which otherwise kept whatever op this adata ran last
+	// counted as a write, as linear deletes are. Set before the branch so that
+	// the batch branch doesn't inherit the op this adata last ran.
 	adata->op = delete_op;
 
 	if (stage->batch_delete_size <= 1) {
@@ -1354,9 +1361,9 @@ random_delete_async(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord,
 		_gen_key(key_val, &adata->key, cdata);
 		rec = _gen_nil_record(tdata);
 
+		// don't destroy delete records: the nil record is the thread's own,
+		// and every delete of the stage reuses it
 		_write_record_async(&adata->key, rec, adata, tdata, cdata);
-
-		_destroy_record(rec, stage);
 	}
 	else {
 		as_batch_records* batch;
@@ -1372,7 +1379,78 @@ random_delete_async(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord,
  *****************************************************************************/
 
 LOCAL_HELPER void
-_async_listener(as_error* err, void* udata, as_event_loop* event_loop)
+_async_count_failure(cdata_t* cdata, int op, bool timeout)
+{
+	if (op == read_op) {
+		if (timeout) {
+			cdata->read_timeout_count++;
+		}
+		else {
+			cdata->read_error_count++;
+		}
+	}
+	else if (op == udf_op) {
+		if (timeout) {
+			cdata->udf_timeout_count++;
+		}
+		else {
+			cdata->udf_error_count++;
+		}
+	}
+	else if (timeout) {
+		cdata->write_timeout_count++;
+	}
+	else {
+		cdata->write_error_count++;
+	}
+}
+
+LOCAL_HELPER void
+_async_log_error(const struct async_data_s* adata, const as_error* err,
+		async_kind_t kind)
+{
+	// the same labels as the sync paths log
+	static const char* const labels[] = {
+		[read_op] = "Read",
+		[write_op] = "Write",
+		[delete_op] = "Delete",
+		[udf_op] = "UDF"
+	};
+	static const char* const kinds[] = {
+		[read_op] = "read",
+		[write_op] = "write",
+		[delete_op] = "delete",
+		[udf_op] = "UDF"
+	};
+	const cdata_t* cdata = adata->cdata;
+
+	switch (kind) {
+		case ASYNC_BATCH:
+			// a batch has no one key, and adata->key isn't set for it
+			blog_error("Batch %s error: ns=%s set=%s code=%d message=%s\n",
+					kinds[adata->op], cdata->namespace, cdata->set, err->code,
+					err->message);
+			break;
+
+		case ASYNC_CDT:
+			blog_error("CDT %s error: ns=%s set=%s key=%" PRId64 " code=%d "
+					"message=%s\n", kinds[adata->op], cdata->namespace,
+					cdata->set, adata->key.value.integer.value, err->code,
+					err->message);
+			break;
+
+		case ASYNC_SINGLE:
+			blog_error("%s error: ns=%s set=%s key=%" PRId64 " code=%d "
+					"message=%s\n", labels[adata->op], cdata->namespace,
+					cdata->set, adata->key.value.integer.value, err->code,
+					err->message);
+			break;
+	}
+}
+
+LOCAL_HELPER void
+_async_listener(as_error* err, void* udata, as_event_loop* event_loop,
+		async_kind_t kind)
 {
 	struct async_data_s* adata = (struct async_data_s*) udata;
 
@@ -1390,15 +1468,14 @@ _async_listener(as_error* err, void* udata, as_event_loop* event_loop)
 			_record_write(cdata, end - adata->start_time);
 		}
 
-		// set the event loop (only effective the first time around but let's
-		// avoid conditional logic)
+		// keep this slot's next command on the event loop that served it
 		adata->ev_loop = event_loop;
 	}
 	else if ((adata->op == read_op || adata->op == delete_op) &&
 			err->code == AEROSPIKE_ERR_RECORD_NOT_FOUND) {
-		// as on the sync paths, reading or deleting a record that isn't there
-		// is a miss, not an error, and the event loop served it as it serves
-		// a hit
+		// as on the sync paths, reading or deleting a missing record is a
+		// miss, not an error, and the next command stays on this event loop,
+		// as after a hit
 		if (adata->op == read_op) {
 			cdata->read_miss_count++;
 		}
@@ -1408,56 +1485,12 @@ _async_listener(as_error* err, void* udata, as_event_loop* event_loop)
 		adata->ev_loop = event_loop;
 	}
 	else {
-		if (err->code == AEROSPIKE_ERR_TIMEOUT) {
-			if (adata->op == read_op) {
-				cdata->read_timeout_count++;
-			}
-			else if (adata->op == udf_op) {
-				cdata->udf_timeout_count++;
-			}
-			else {
-				cdata->write_timeout_count++;
-			}
-		}
-		else {
-			if (adata->op == read_op) {
-				cdata->read_error_count++;
-			}
-			else if (adata->op == udf_op) {
-				cdata->udf_error_count++;
-			}
-			else {
-				cdata->write_error_count++;
-			}
+		bool timeout = err->code == AEROSPIKE_ERR_TIMEOUT;
 
-			if (cdata->debug) {
-				const static char* op_strs[] = {
-					"Read",
-					"Write",
-					"Delete",
-					"UDF"
-				};
-				const static char* batch_op_strs[] = {
-					"read",
-					"write",
-					"delete",
-					"UDF"
-				};
-				if (adata->batch) {
-					// a batch has no one key, and adata->key isn't set for it
-					blog_error("Batch %s error: ns=%s set=%s code=%d "
-							"message=%s\n",
-							batch_op_strs[adata->op], cdata->namespace,
-							cdata->set, err->code, err->message);
-				}
-				else {
-					blog_error("%s error: ns=%s set=%s key=%" PRId64 " code=%d "
-							"message=%s\n",
-							op_strs[adata->op], cdata->namespace, cdata->set,
-							adata->key.value.integer.value, err->code,
-							err->message);
-				}
-			}
+		_async_count_failure(cdata, adata->op, timeout);
+
+		if (!timeout && cdata->debug) {
+			_async_log_error(adata, err, kind);
 		}
 
 		if (err->code == AEROSPIKE_ERR_NO_MORE_CONNECTIONS) {
@@ -1474,20 +1507,20 @@ LOCAL_HELPER void
 _async_read_listener(as_error* err, as_record* rec, void* udata,
 		as_event_loop* event_loop)
 {
-	_async_listener(err, udata, event_loop);
+	_async_listener(err, udata, event_loop, ASYNC_SINGLE);
 }
 
 LOCAL_HELPER void
 _async_write_listener(as_error* err, void* udata, as_event_loop* event_loop)
 {
-	_async_listener(err, udata, event_loop);
+	_async_listener(err, udata, event_loop, ASYNC_SINGLE);
 }
 
 LOCAL_HELPER void
 _async_batch_read_listener(as_error* err, as_batch_read_records* records,
 		void* udata, as_event_loop* event_loop)
 {
-	_async_listener(err, udata, event_loop);
+	_async_listener(err, udata, event_loop, ASYNC_BATCH);
 	if (records != NULL) {
 		as_batch_read_destroy(records);
 	}
@@ -1497,7 +1530,7 @@ LOCAL_HELPER void
 _async_batch_write_listener(as_error* err, as_batch_records* records,
 		void* udata, as_event_loop* event_loop)
 {
-	_async_listener(err, udata, event_loop);
+	_async_listener(err, udata, event_loop, ASYNC_BATCH);
 
 	if (records != NULL) {
 		for (uint32_t i = 0; i < records->list.size; i++) {
@@ -1512,9 +1545,15 @@ LOCAL_HELPER void
 _async_val_listener(as_error* err, as_val* val, void* udata,
 		as_event_loop* event_loop)
 {
-	// the client destroys val once this returns, so destroying it here too
-	// freed it twice: any async UDF that returned a value corrupted the heap
-	_async_listener(err, udata, event_loop);
+	// the client destroys val after this returns
+	_async_listener(err, udata, event_loop, ASYNC_SINGLE);
+}
+
+LOCAL_HELPER void
+_async_cdt_listener(as_error* err, as_record* rec, void* udata,
+		as_event_loop* event_loop)
+{
+	_async_listener(err, udata, event_loop, ASYNC_CDT);
 }
 
 LOCAL_HELPER struct async_data_s*
@@ -1707,9 +1746,8 @@ linear_deletes_async(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord,
 			_gen_key(key_val, &adata->key, cdata);
 			rec = _gen_nil_record(tdata);
 
+			// don't destroy delete records
 			_write_record_async(&adata->key, rec, adata, tdata, cdata);
-
-			_destroy_record(rec, stage);
 			key_val++;
 		}
 		else {
@@ -1999,14 +2037,13 @@ _cdt_op_async(as_key* key, const as_operations* ops,
 	as_status status;
 	as_error err;
 
-	adata->batch = false;
 	adata->start_time = cf_getus();
 	status = aerospike_key_operate_async(&cdata->client, &err,
-			&tdata->policies.operate, key, ops, _async_read_listener, adata,
+			&tdata->policies.operate, key, ops, _async_cdt_listener, adata,
 			adata->ev_loop, NULL);
 
 	if (status != AEROSPIKE_OK) {
-		_async_read_listener(&err, NULL, adata, adata->ev_loop);
+		_async_cdt_listener(&err, NULL, adata, adata->ev_loop);
 	}
 
 	return status;
@@ -2254,9 +2291,9 @@ do_async_workload(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord,
 	}
 	queue_free(&adata_q);
 
-	// a linear stage is done once every command it issued has completed, and
-	// not before: the stage's last stats line prints as soon as coord hears
-	// it's done, so commands still in flight then were never reported
+	// a linear stage is done only after every command it issued has completed.
+	// The stage's last stats line prints as soon as coord learns the stage is
+	// done, so a command still in flight then would go uncounted.
 	if (stage->workload.type == WORKLOAD_TYPE_I ||
 			stage->workload.type == WORKLOAD_TYPE_D) {
 		thr_coordinator_complete(coord);
@@ -2376,11 +2413,15 @@ terminate_stage(const cdata_t* cdata, tdata_t* tdata, stage_t* stage)
 		_terminate_cdt_stage(tdata);
 	}
 	else if (!stage->random) {
-		if (stage->workload.write_all_pct != 0) {
-			as_record_destroy(&tdata->fixed_full_record);
-		}
-		if (stage->workload.write_all_pct != 100) {
-			as_record_destroy(&tdata->fixed_partial_record);
+		// the same conditions as init_stage's, which leaves the records of a
+		// stage without writes uninitialized
+		if (workload_contains_writes(&stage->workload)) {
+			if (stage->workload.write_all_pct != 0) {
+				as_record_destroy(&tdata->fixed_full_record);
+			}
+			if (stage->workload.write_all_pct != 100) {
+				as_record_destroy(&tdata->fixed_partial_record);
+			}
 		}
 
 		if (workload_contains_udfs(&stage->workload)) {

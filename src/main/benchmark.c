@@ -189,16 +189,23 @@ as_client_log_cb(as_log_level level, const char* func, const char* file,
 {
 	va_list ap;
 	va_start(ap, fmt);
+
+	// the newline is printed apart from the message, so hold stdout until it
+	// ends to keep a stats line out of the middle of it
+	flockfile(stdout);
 	blog_detailv(level, fmt, ap);
-	va_end(ap);
 	printf("\n");
+	funlockfile(stdout);
+
+	va_end(ap);
 	return true;
 }
 
 LOCAL_HELPER int
 connect_to_server(args_t* args, aerospike* client)
 {
-	// closed here when connecting fails; after a connect, benchmark() closes them
+	// closed here if connecting fails; after a connect, run_benchmark()
+	// closes them
 	bool loops = false;
 
 	if (stages_contain_async(&args->stages)) {
@@ -219,6 +226,7 @@ connect_to_server(args_t* args, aerospike* client)
 
 	if (!as_config_add_hosts(&cfg, args->hosts, args->port)) {
 		blog_error("Invalid host(s) %s\n", args->hosts);
+		as_config_destroy(&cfg);
 
 		if (loops) {
 			as_event_close_loops();
@@ -260,8 +268,10 @@ connect_to_server(args_t* args, aerospike* client)
 	as_policies* p = &cfg.policies;
 	p->info.timeout = 10000;
 
-	// Transfer ownership of all heap allocated TLS fields via shallow copy.
+	// Transfer ownership of all heap allocated TLS fields via shallow copy, and
+	// forget them here, so that _free_args() doesn't free them too.
 	memcpy(&cfg.tls, &args->tls, sizeof(as_config_tls));
+	memset(&args->tls, 0, sizeof(as_config_tls));
 	cfg.auth_mode = args->auth_mode;
 
 	aerospike_init(client, &cfg);
@@ -271,20 +281,33 @@ connect_to_server(args_t* args, aerospike* client)
 	password_wipe(args->password, sizeof(args->password));
 
 	as_error err;
-	
-	if (aerospike_connect(client, &err) != AEROSPIKE_OK) {
+	as_status status = aerospike_connect(client, &err);
+
+	// The client reads these only while connecting. Its own copies, the
+	// cluster's password hash and, with external authentication, its password,
+	// are out of asbench's reach.
+	password_wipe(client->config.password, sizeof(client->config.password));
+
+	if (client->config.tls.keyfile_pw != NULL) {
+		password_wipe(client->config.tls.keyfile_pw,
+				strlen(client->config.tls.keyfile_pw));
+	}
+
+	if (status != AEROSPIKE_OK) {
 		blog_error("%s\n", err.message);
 
-		// From C client 8.0.0, async clients need aerospike_close() even after
-		// a failed connect: aerospike_destroy() does nothing in async mode, and
-		// close releases what the client set up. Sync clients are unaffected.
+		// From C client 8.0.0, an async client needs aerospike_close() even
+		// after a failed connect, to release its seed provider and address
+		// translator. aerospike_destroy() frees the rest of the config only
+		// once no event loop is left, so the loops close first.
 		as_error close_err;
 		aerospike_close(client, &close_err);
-		aerospike_destroy(client);
 
 		if (loops) {
 			as_event_close_loops();
 		}
+
+		aerospike_destroy(client);
 		return 1;
 	}
 	return 0;
@@ -427,9 +450,9 @@ init_tdata(const args_t* args, cdata_t* cdata, thr_coord_t* coord,
 	p->remove.commit_level = args->write_commit_level;
 	p->remove.durable_delete = args->durable_deletes;
 
-	// each record of a batch write, and of a batch delete, which is a batch
-	// write of nil bins, takes these from batch_write; its TTL travels in its
-	// operations
+	// a batch delete is a batch write of nil bins, so batch writes and
+	// deletes both take these per record from batch_write. Each record's
+	// TTL is set in its operations.
 	p->batch_write.key = args->key;
 	p->batch_write.commit_level = args->write_commit_level;
 	p->batch_write.durable_delete = args->durable_deletes;

@@ -13,17 +13,22 @@ REDHAT_DEPS="libtool automake autoconf m4 cmake make gcc gcc-c++ zlib zlib-devel
 FPM_DEPS_EL8="ruby rubygems redhat-rpm-config rpm-build"
 FPM_DEPS_EL="ruby rpmdevtools"
 
-# libuv is linked into the packages: pinned by commit, since a tag can be
-# moved, and built position independent for the PIE asbench, with the
-# hardening asbench's own code gets
+# The packages link libuv statically. It is pinned by commit, since a tag can
+# move, and built position independent, which the PIE asbench needs, with the
+# same hardening flags as asbench's own code. As in the Makefile, the
+# compiler's own _FORTIFY_SOURCE level is kept where it has one.
 function install_libuv() {
+	local defs fortify=
+	defs=$(cc -O2 -dM -E - </dev/null)
+	grep -q _FORTIFY_SOURCE <<<"$defs" || fortify=-D_FORTIFY_SOURCE=2
+
 	cd /opt
 	git clone https://github.com/libuv/libuv
 	cd libuv
 	git checkout 988f2bfc4defb9a85a536a3e645834c161143ee0 # v1.43.0
 	sh autogen.sh
 	./configure --enable-static --disable-shared --with-pic \
-		CFLAGS="-O2 -fstack-protector-strong -D_FORTIFY_SOURCE=2"
+		CFLAGS="-O2 -fstack-protector-strong $fortify"
 	make
 	make install
 	cd /

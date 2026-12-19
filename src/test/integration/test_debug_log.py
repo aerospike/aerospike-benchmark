@@ -10,10 +10,16 @@ import lib
 # short.
 
 NAMESPACE = "nosuchns"
-TIMED = ["--duration", "1", "--throughput", "200"]
+# --latency so that the hdr: lines, printed in pieces, run while errors are
+# logged
+TIMED = ["--duration", "1", "--throughput", "200", "--latency"]
+# past 32 bits, so a key printed with %d shows only its low half
+START = 2**32
+KEYS = ["--start-key", str(START), "--keys", "10"]
 LINE = re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3} ERROR ")
-KEYED = re.compile(r"(Write|Read|Delete|UDF) error: ns=" + NAMESPACE +
-		r" set=" + lib.SET + r" key=(-?\d+) code=-?\d+ message=[^\n]*")
+KEYED = re.compile(r"(Write|Read|Delete|UDF|CDT write|CDT read) error: ns=" +
+		NAMESPACE + r" set=" + lib.SET +
+		r" key=(-?\d+) code=-?\d+ message=[^\n]*")
 BATCH = re.compile(r"Batch (write|read|delete) error: ns=" + NAMESPACE +
 		r" set=" + lib.SET + r" code=-?\d+ message=[^\n]*")
 
@@ -64,34 +70,42 @@ def batch(logs, label):
 
 @pytest.mark.parametrize("mode", [[], ["--async"]], ids=["sync", "async"])
 def test_write_errors_log_each_key(mode):
-	logs = error_logs(["--workload", "I", "--start-key", "0", "--keys", "10"] +
-			mode)
+	logs = error_logs(["--workload", "I"] + KEYS + mode)
 	keys = keyed(logs, "Write")
-	assert sorted(keys) == list(range(10)), logs
+	assert sorted(keys) == list(range(START, START + 10)), logs
 
 
 @pytest.mark.parametrize("mode", [[], ["--async"]], ids=["sync", "async"])
 def test_read_errors_log_their_keys(mode):
-	logs = error_logs(["--workload", "RU,100", "--start-key", "0", "--keys",
-			"10"] + TIMED + mode)
+	logs = error_logs(["--workload", "RU,100"] + KEYS + TIMED + mode)
 	keys = keyed(logs, "Read")
-	assert set(keys) <= set(range(10)), head(str(logs))
+	assert set(keys) <= set(range(START, START + 10)), head(str(logs))
 	assert len(set(keys)) > 1, head(str(logs))
 
 
 @pytest.mark.parametrize("mode", [[], ["--async"]], ids=["sync", "async"])
 def test_udf_errors_log_their_keys(mode):
 	logs = error_logs(["--workload", "RUF,0,0", "-upn", "test_module", "-ufn",
-			"hello_world", "--start-key", "0", "--keys", "10"] + TIMED + mode)
+			"hello_world"] + KEYS + TIMED + mode)
 	keys = keyed(logs, "UDF")
-	assert set(keys) <= set(range(10)), head(str(logs))
+	assert set(keys) <= set(range(START, START + 10)), head(str(logs))
 
 
-def test_async_delete_errors_say_delete():
-	logs = error_logs(["--workload", "RUD,0,0", "--start-key", "0", "--keys",
-			"10", "--async"] + TIMED)
+# a delete gets the same label sync and async
+@pytest.mark.parametrize("mode", [[], ["--async"]], ids=["sync", "async"])
+def test_delete_errors_say_delete(mode):
+	logs = error_logs(["--workload", "RUD,0,0"] + KEYS + TIMED + mode)
 	keys = keyed(logs, "Delete")
-	assert set(keys) <= set(range(10)), head(str(logs))
+	assert set(keys) <= set(range(START, START + 10)), head(str(logs))
+
+
+# a CDT command gets the same label sync and async
+@pytest.mark.parametrize("mode", [[], ["--async"]], ids=["sync", "async"])
+def test_cdt_errors_say_cdt(mode):
+	logs = error_logs(["--workload", "C,0", "-o", "[3*I1]"] + KEYS + TIMED +
+			mode)
+	keys = keyed(logs, "CDT write")
+	assert set(keys) <= set(range(START, START + 10)), head(str(logs))
 
 
 @pytest.mark.parametrize("mode", [[], ["--async"]], ids=["sync", "async"])
@@ -106,7 +120,8 @@ def test_batch_read_errors(mode):
 			"20", "--batch-read-size", "5"] + TIMED + mode), "read")
 
 
-def test_async_batch_delete_errors():
-	# the batch branch used to keep whatever op the command slot ran last
+# guards: a batch delete labeled with whatever op its command slot ran last
+@pytest.mark.parametrize("mode", [[], ["--async"]], ids=["sync", "async"])
+def test_batch_delete_errors(mode):
 	batch(error_logs(["--workload", "RUD,0,0", "--start-key", "0", "--keys",
-			"20", "--batch-delete-size", "5", "--async"] + TIMED), "delete")
+			"20", "--batch-delete-size", "5"] + TIMED + mode), "delete")
