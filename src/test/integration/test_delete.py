@@ -183,8 +183,8 @@ def test_linear_delete_reports_every_delete(mode, commands):
 	assert(len(lib.scan_records()) == 0)
 
 
-# Every delete of a random stage sends the thread's one nil record, so it must
-# survive the stage's first delete. --random makes the stage random.
+# Every delete of a random stage must keep working after the stage's first,
+# with the thread's records reused. --random makes the stage random.
 @pytest.mark.parametrize("mode", [[], ["--async"]], ids=["sync", "async"])
 def test_random_deletes_keep_deleting(mode):
 	lib.run_benchmark(["--workload", "I", "--start-key", "0", "--keys", "1000"])
@@ -198,3 +198,82 @@ def test_random_deletes_keep_deleting(mode):
 	assert(writes.errors == 0), out
 	assert("Delete error" not in out and "code=4" not in out), out
 	assert(len(lib.scan_records()) < 999)
+
+
+DELETE_STATS = ("client_delete_success", "client_delete_not_found",
+		"client_write_success", "batch_sub_delete_success",
+		"batch_sub_delete_not_found", "batch_sub_write_success")
+
+# TOOLS-2223: a delete of the whole record is a record delete, which the server
+# counts as a delete, not a write, single or batch, sync or async.
+@pytest.mark.parametrize("mode, batch", [
+		([], False),
+		(["--async"], False),
+		(["--batch-delete-size", "10"], True),
+		(["--async", "--batch-delete-size", "10"], True)],
+		ids=["sync", "async", "batch", "async_batch"])
+def test_linear_delete_is_record_delete(mode, batch):
+	lib.run_benchmark(["--workload", "I", "--start-key", "0", "--keys", "100"])
+	before = lib.namespace_stats(*DELETE_STATS)
+	rc, out = lib.run_benchmark_output(["--workload", "DB", "--start-key", "0",
+			"--keys", "100", "-z", "1"] + mode, do_reset=False)
+	delta = lib.stats_delta(before, lib.namespace_stats(*DELETE_STATS))
+
+	assert(rc == 0), out
+	deletes = "batch_sub_delete_success" if batch else "client_delete_success"
+	assert(delta[deletes] == 100), delta
+	assert(delta["client_write_success"] == 0), delta
+	assert(delta["batch_sub_write_success"] == 0), delta
+	assert(len(lib.scan_records()) == 0)
+
+# A record delete of a missing record is a miss, as the server sees it too.
+@pytest.mark.parametrize("mode", [[], ["--async"]], ids=["sync", "async"])
+def test_record_delete_of_missing_records(mode):
+	lib.run_benchmark(["--workload", "I", "--start-key", "50", "--keys", "50"])
+	before = lib.namespace_stats(*DELETE_STATS)
+	rc, out = lib.run_benchmark_output(["--workload", "DB", "--start-key", "0",
+			"--keys", "100", "-z", "1"] + mode, do_reset=False)
+	delta = lib.stats_delta(before, lib.namespace_stats(*DELETE_STATS))
+
+	assert(rc == 0), out
+	assert(delta["client_delete_success"] == 50), delta
+	assert(delta["client_delete_not_found"] == 50), delta
+	assert(lib.write_totals(out).errors == 0), out
+
+# RUD's deletes are record deletes too.
+@pytest.mark.parametrize("mode", [[], ["--async"]], ids=["sync", "async"])
+def test_random_deletes_are_record_deletes(mode):
+	lib.run_benchmark(["--workload", "I", "--start-key", "0", "--keys", "1000"])
+	before = lib.namespace_stats(*DELETE_STATS)
+	rc, out = lib.run_benchmark_output(["--workload", "RUD,0,0", "--start-key",
+			"0", "--keys", "1000", "--duration", "1", "--throughput", "500"]
+			+ mode, do_reset=False)
+	delta = lib.stats_delta(before, lib.namespace_stats(*DELETE_STATS))
+
+	assert(rc == 0), out
+	assert(delta["client_delete_success"] > 0), delta
+	assert(delta["client_write_success"] == 0), delta
+
+# A DB stage with --write-bins deletes only those bins, which is a write. One
+# thread, so that batches don't overrun the threads' key ranges.
+@pytest.mark.parametrize("mode", [[], ["--batch-delete-size", "10"]],
+		ids=["single", "batch"])
+def test_bin_delete_is_write(mode):
+	lib.run_benchmark(["--workload", "I", "--start-key", "0", "--keys", "100",
+			"-o", "I1,I2"])
+	before = lib.namespace_stats(*DELETE_STATS)
+	rc, out = lib.run_benchmark_output(["--workload", "DB", "--start-key", "0",
+			"--keys", "100", "-z", "1", "-o", "I1,I2", "--write-bins", "1"] + mode,
+			do_reset=False)
+	delta = lib.stats_delta(before, lib.namespace_stats(*DELETE_STATS))
+
+	assert(rc == 0), out
+	writes = "batch_sub_write_success" if mode else "client_write_success"
+	assert(delta[writes] == 100), delta
+	assert(delta["client_delete_success"] == 0), delta
+	assert(delta["batch_sub_delete_success"] == 0), delta
+
+	def only_second_bin(meta, key, bins):
+		assert(list(bins) == ["testbin_2"]), bins
+
+	lib.check_for_range(0, 100, only_second_bin)

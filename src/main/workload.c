@@ -353,7 +353,10 @@ stages_set_defaults_and_parse(stages_t* stages, const stage_defs_t* stage_defs,
 
 	int ret = 0;
 
-	stages->stages = (stage_t*) cf_malloc(stage_defs->n_stages * sizeof(stage_t));
+	// zeroed, so that a stage which fails to parse partway, such as on an
+	// unknown workload, holds nothing that free_workload_config() would free
+	stages->stages = (stage_t*) cf_calloc(stage_defs->n_stages,
+			sizeof(stage_t));
 	stages->n_stages = stage_defs->n_stages;
 	stages->valid = true;
 
