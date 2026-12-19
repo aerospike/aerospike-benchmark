@@ -1,5 +1,6 @@
 import os
 import re
+import sys
 import shutil
 import string
 import subprocess
@@ -200,3 +201,24 @@ def test_tls_agent(server, agent, address, ca_opt):
 def test_63_byte_password(server, agent):
 	login_and_write(server, "sa_max_len", ["-P", "secrets:asbench:max_len",
 		"--sa-port", agent.port])
+
+
+# While asbench runs, no copy of the login password is left in its memory: not
+# in its own buffers, the client's config or the stdio buffer of the file it
+# was read from. (The cluster keeps the password's bcrypt hash, which isn't
+# the password.)
+@pytest.mark.skipif(not sys.platform.startswith("linux"),
+		reason="reads /proc/<pid>/mem")
+@pytest.mark.parametrize("mode", [[], ["--async"]], ids=["sync", "async"])
+def test_login_password_not_left_in_memory(server, tmp_path, mode):
+	pw_file = tmp_path / "pw"
+	pw_file.write_text(SECRET + "\n")
+
+	found, rc, out = lib.scan_while_running([ASBENCH, "-h", "127.0.0.1:%d" %
+		server.port, "-n", lib.NAMESPACE, "-s", new_set(), "-z", "1", "-k",
+		"100", "-U", "sa", "-P", "file:%s" % pw_file, "-w", "RU",
+		"--duration", "5"] + mode, SECRET)
+
+	assert(rc == 0), out
+	assert(lib.write_totals(out).hits > 0), out
+	assert(found == []), found

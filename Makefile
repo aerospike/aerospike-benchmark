@@ -402,8 +402,15 @@ test: unit integration
 .PHONY: unit
 unit: |  test_target/test
 	@echo
-	@#valgrind --tool=memcheck --leak-check=full --track-origins=yes ./test_target/test
 	@./test_target/test
+
+# the unit tests under valgrind, which fail on any memory error or definite
+# leak. CK_FORK=no runs every test in this one process, with one report.
+.PHONY: unit-valgrind
+unit-valgrind: | test_target/test
+	@echo
+	CK_FORK=no valgrind --leak-check=full --errors-for-leak-kinds=definite \
+		--error-exitcode=99 ./test_target/test
 
 test_target:
 	mkdir $@

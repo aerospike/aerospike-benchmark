@@ -1075,3 +1075,51 @@ for _sig in g_orig_handlers:
 # shut down the aerospike cluster when the tests are over
 atexit.register(stop_silent)
 
+
+def secret_in_memory(pid, secret):
+	"""
+	The writable mappings of process pid that hold secret's bytes, as lines of
+	/proc/<pid>/maps: its heap, its anonymous mappings, its stacks and the data
+	of everything it has loaded. Linux only. Reading another process's memory
+	needs ptrace access to it, which a parent has to its child.
+	"""
+	found = []
+	with open("/proc/%d/maps" % pid) as maps, \
+			open("/proc/%d/mem" % pid, "rb", 0) as mem:
+		for line in maps:
+			fields = line.split()
+			if not fields[1].startswith("rw"):
+				continue
+			start, end = (int(a, 16) for a in fields[0].split("-"))
+			try:
+				mem.seek(start)
+				data = mem.read(end - start)
+			except (OSError, ValueError, OverflowError):
+				continue
+			if secret in data:
+				found.append(line.strip())
+	return found
+
+
+def scan_while_running(cmd, secret, after=2.5):
+	"""
+	Runs cmd, a timed asbench run with no secret on its command line or in its
+	environment, looks for secret in its memory after seconds, then lets it
+	finish. Returns the mappings that held secret, the exit code and the
+	output.
+	"""
+	proc = subprocess.Popen(cmd, cwd=absolute_path("../../.."),
+			stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+			stderr=subprocess.STDOUT, text=True,
+			env={"PATH": os.environ.get("PATH", "")})
+	try:
+		time.sleep(after)
+		assert proc.poll() is None, "asbench ended before the scan:\n" + \
+				proc.communicate(timeout=30)[0]
+		found = secret_in_memory(proc.pid, secret.encode())
+		out = proc.communicate(timeout=RUN_TIMEOUT)[0]
+	finally:
+		if proc.poll() is None:
+			proc.kill()
+			proc.wait()
+	return found, proc.returncode, out

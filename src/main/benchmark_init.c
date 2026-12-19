@@ -2492,6 +2492,9 @@ _load_defaults(args_t* args)
 	args->start_key = 1;
 	args->keys = 1000000;
 	memset(&args->stage_defs, 0, sizeof(struct stage_defs_s));
+	// not valid until parsed, so _free_args() frees nothing if asbench stops
+	// first
+	memset(&args->stages, 0, sizeof(args->stages));
 	args->workload_stages_file = NULL;
 	obj_spec_parse(&args->obj_spec, "I");
 	args->transaction_worker_threads = 16;
@@ -2583,10 +2586,10 @@ LOCAL_HELPER void
 _free_args(args_t* args)
 {
 	obj_spec_free(&args->obj_spec);
-	if (args->workload_stages_file) {
-		cf_free(args->workload_stages_file);
-		free_workload_config(&args->stages);
-	}
+	cf_free(args->workload_stages_file);
+	// still owned here unless run_benchmark() moved them into its own data,
+	// as --gen-bench doesn't
+	free_workload_config(&args->stages);
 	cf_free(args->hdr_output);
 	cf_free(args->histogram_output);
 	cf_free(args->bin_name);

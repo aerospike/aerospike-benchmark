@@ -60,6 +60,12 @@ To run the unit tests, call
 make test [EVENT_LIB=libev|libuv|libevent]
 ```
 
+To run the unit tests under valgrind, which fails on any memory error or definite leak (Linux, with `valgrind` installed), run
+
+```sh
+make unit-valgrind [EVENT_LIB=libev|libuv|libevent]
+```
+
 To generate coverage data for the unit tests, run
 
 ```sh

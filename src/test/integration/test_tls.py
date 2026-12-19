@@ -6,6 +6,7 @@ import os
 import shutil
 import string
 import subprocess
+import sys
 import tempfile
 import types
 import uuid
@@ -223,3 +224,34 @@ def test_tls12_cipher_suite_leaves_tls13_its_defaults(tls13, tls12):
 	assert(records == KEYS), out
 	assert("TLS version: TLSv1.2" in out), out
 	assert("TLS cipher: " + cipher in out), out
+
+
+KEY_PASSWORD = "k3y-f1le-pw-7Wq"
+
+
+# While asbench runs over TLS with an encrypted client key, no copy of the key
+# file's password is left in its memory: not in its own buffers, the client's
+# TLS config or OpenSSL's decryption.
+@pytest.mark.skipif(not sys.platform.startswith("linux"),
+		reason="reads /proc/<pid>/mem")
+@pytest.mark.parametrize("mode", [[], ["--async"]], ids=["sync", "async"])
+def test_key_password_not_left_in_memory(tls13, certs, tmp_path, mode):
+	ca = (os.path.join(certs.dir, "ca.pem"), os.path.join(certs.dir, "ca-key.pem"))
+	cert, key = make_cert(str(tmp_path), "client", ca, "DNS:asbench-client")
+	encrypted = str(tmp_path / "client-key-enc.pem")
+	subprocess.run(["openssl", "pkcs8", "-topk8", "-v2", "aes-256-cbc", "-in",
+		key, "-out", encrypted, "-passout", "pass:" + KEY_PASSWORD], check=True,
+		capture_output=True, timeout=60)
+	pw_file = tmp_path / "pw"
+	pw_file.write_text(KEY_PASSWORD + "\n")
+
+	found, rc, out = lib.scan_while_running([ASBENCH, "-h",
+		"127.0.0.1:%s:%d" % (TLS_NAME, tls13.tls_port), "--tls-enable",
+		"--tls-cafile", tls13.ca, "--tls-certfile", cert, "--tls-keyfile",
+		encrypted, "--tls-keyfile-password=file:%s" % pw_file, "-n",
+		lib.NAMESPACE, "-s", "tls_" + uuid.uuid4().hex[:8], "-z", "1", "-k",
+		"100", "-w", "RU", "--duration", "5"] + mode, KEY_PASSWORD)
+
+	assert(rc == 0), out
+	assert(lib.write_totals(out).hits > 0), out
+	assert(found == []), found
