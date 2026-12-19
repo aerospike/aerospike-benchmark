@@ -13,6 +13,10 @@ import uuid
 
 import pytest
 
+# enterprise.py, shared with the FIPS tests, is in src/test
+import sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+
 import lib
 
 SECRET = "s3cr3t-pw"

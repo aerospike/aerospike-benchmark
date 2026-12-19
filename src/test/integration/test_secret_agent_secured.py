@@ -3,22 +3,18 @@ import re
 import shutil
 import string
 import subprocess
-import time
 import types
 import uuid
 
-import aerospike
 import pytest
 
+import enterprise
 import lib
 from conftest import (AGENT_DIR, CONNECT_FAILED, PARSED_LOOKING_SECRET, SECRET,
 		assert_no_secret, b64, closed_port, write)
 
 ROOT = lib.absolute_path("../../..")
 ASBENCH = os.path.join(ROOT, "test_target", "asbench")
-SERVER_IMAGE = "aerospike/aerospike-server-enterprise"
-SERVER_TAG = "8.2.0.0"
-SERVER_READY_TIMEOUT = 60
 REFERENCE = "secrets:asbench:wrong"
 
 USERS = {
@@ -34,60 +30,16 @@ READ_STATS = re.compile(r"\bread\(tps=\d+ \(hit=(\d+) miss=(\d+)\) "
 		r"timeouts=(\d+) errors=(\d+)\)")
 
 
-def feature_key():
-	key = "".join(os.environ.get("FEATKEY", "").split())
-
-	if not key:
-		if os.environ.get("CI"):
-			pytest.fail("FEATKEY must be set in CI: export FEATKEY=$(base64 < "
-					"features.conf)")
-		pytest.skip("FEATKEY is not set: export FEATKEY=$(base64 < "
-				"features.conf) to run the secured server tests")
-
-	return key
-
-
-def cluster_stable(client):
-	keys = set()
-	for err, resp in client.info_all("cluster-stable:size=1").values():
-		value = (resp or "").split("\t", 1)[-1].strip()
-		keys.add(None if err or not value or value.upper().startswith("ERROR")
-				else value)
-	return len(keys) == 1 and None not in keys
-
-
-def connect_admin(port, container):
-	config = {"hosts": [("127.0.0.1", port)], "user": "admin",
-		"password": "admin"}
-	deadline = time.time() + SERVER_READY_TIMEOUT
-	client = None
-
-	while True:
-		try:
-			client = client or aerospike.client(config).connect()
-			if cluster_stable(client):
-				return client
-		except Exception:
-			lib._check_container_running(container)
-			if time.time() > deadline:
-				raise
-		if time.time() > deadline:
-			raise RuntimeError("secured server on port %d is not stable" % port)
-		time.sleep(0.5)
-
-
 @pytest.fixture(scope="module")
 def server():
 	"""
 	A single Enterprise node with security enabled. The harness client is
 	logged in as admin, which may also read, and the users in USERS exist.
 	"""
-	key = feature_key()
+	key = enterprise.feature_key("secured server tests")
 	port = lib._pick_base_port()
 	name = "asbench-sa-sec-%d" % port
 	work = lib.mount_dir(name)
-	container = None
-	client = None
 
 	try:
 		with open(lib.absolute_path("aerospike_secured.conf")) as f:
@@ -97,41 +49,22 @@ def server():
 
 		lib._remove_stale_containers()
 
-		try:
-			lib.DOCKER_CLIENT.images.get("%s:%s" % (SERVER_IMAGE, SERVER_TAG))
-		except Exception:
-			lib.DOCKER_CLIENT.images.pull(SERVER_IMAGE, tag=SERVER_TAG)
-
-		container = lib.DOCKER_CLIENT.containers.run(
-				"%s:%s" % (SERVER_IMAGE, SERVER_TAG),
-				command="/usr/bin/asd --foreground --config-file "
-					"%s/aerospike.conf" % lib.CONTAINER_DIR,
-				name=name,
-				ports={"%d/tcp" % port: ("127.0.0.1", port)},
-				volumes={work: {"bind": lib.CONTAINER_DIR, "mode": "ro"}},
-				environment={"FEATURES": key},
-				labels={lib.CONTAINER_LABEL: name,
-					lib.CONTAINER_OWNER_LABEL: str(os.getpid())},
-				detach=True)
-
-		client = connect_admin(port, container)
-		client.admin_grant_roles("admin", ["read"])
-		client.close()
-		client = None
-		client = connect_admin(port, container)
-
-		for user, password in USERS.items():
-			client.admin_create_user(user, password, ["read-write"])
-
-		yield types.SimpleNamespace(port=port, client=client)
-	finally:
-		if client is not None:
+		with enterprise.node(lib.DOCKER_CLIENT, name, work, lib.CONTAINER_DIR,
+				[port], key, {lib.CONTAINER_LABEL: name,
+					lib.CONTAINER_OWNER_LABEL: str(os.getpid())}) as container:
+			client = enterprise.connect(port, container, "admin", "admin")
+			client.admin_grant_roles("admin", ["read"])
 			client.close()
-		if container is not None:
+			client = enterprise.connect(port, container, "admin", "admin")
+
 			try:
-				container.remove(force=True)
-			except Exception as e:
-				print("Failed to remove secured server container:", e)
+				for user, password in USERS.items():
+					client.admin_create_user(user, password, ["read-write"])
+
+				yield types.SimpleNamespace(port=port, client=client)
+			finally:
+				client.close()
+	finally:
 		shutil.rmtree(work, ignore_errors=True)
 
 

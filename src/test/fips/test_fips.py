@@ -1,21 +1,22 @@
+import contextlib
 import os
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
-import time
 import types
 import uuid
 
-import aerospike
 import docker
 import pytest
 
+# enterprise.py, shared with the integration tests, is in src/test
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+
+import enterprise
+
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.."))
-SERVER_IMAGE = "aerospike/aerospike-server-enterprise"
-# 8.2.1 accepts TLS 1.3 when the tls stanza allows it, as SERVER_CONF's does
-SERVER_TAG = "8.2.1.0"
-SERVER_READY_TIMEOUT = 60
 # the el9 package is built and tested on the image the release builds it on:
 # 9.6 ships OpenSSL 3.2.2, the oldest the package is tested against
 RHEL_IMAGE = "redhat/ubi9"
@@ -91,19 +92,6 @@ namespace {namespace} {{
 """
 
 
-def feature_key():
-	key = "".join(os.environ.get("FEATKEY", "").split())
-
-	if not key:
-		if os.environ.get("CI"):
-			pytest.fail("FEATKEY must be set in CI: export FEATKEY=$(base64 < "
-					"features.conf)")
-		pytest.skip("FEATKEY is not set: export FEATKEY=$(base64 < "
-				"features.conf) to run the FIPS tests")
-
-	return key
-
-
 def free_port():
 	with socket.socket() as s:
 		s.bind(("127.0.0.1", 0))
@@ -176,40 +164,23 @@ def remove_leftovers(client):
 			network.remove()
 
 
-def cluster_stable(client):
-	keys = set()
-	for err, resp in client.info_all("cluster-stable:size=1").values():
-		value = (resp or "").split("\t", 1)[-1].strip()
-		keys.add(None if err or not value or value.upper().startswith("ERROR")
-				else value)
-	return len(keys) == 1 and None not in keys
+def quietly(cleanup, what):
+	"""
+	Runs a cleanup step, and prints rather than raises if it fails.
+	"""
+	try:
+		cleanup()
+	except Exception as e:
+		print("FIPS test cleanup of the %s failed: %s" % (what, e))
 
 
-def connect(port, container, user, password):
-	config = {"hosts": [("127.0.0.1", port)], "user": user,
-		"password": password}
-	deadline = time.time() + SERVER_READY_TIMEOUT
-	client = None
-
-	while True:
-		try:
-			client = client or aerospike.client(config).connect()
-			if cluster_stable(client):
-				return client
-		except Exception:
-			container.reload()
-			if container.status != "running":
-				raise RuntimeError("FIPS test server on port %d stopped:\n%s"
-						% (port, container.logs().decode(errors="replace")))
-
-		# also when the client connects but the cluster never becomes stable
-		if time.time() > deadline:
-			raise RuntimeError("FIPS test server on port %d never became stable:\n%s"
-					% (port, container.logs().decode(errors="replace")))
-		time.sleep(0.5)
-
-
-def run_container(docker_client, name, labels, network, volumes):
+@contextlib.contextmanager
+def rhel_container(docker_client, name, labels, network, volumes):
+	"""
+	A clean RHEL 9 container that sleeps, with volumes mounted, and a run()
+	that runs a command in it with a time limit. Removed however the block
+	ends.
+	"""
 	container = docker_client.containers.run(
 			"%s:%s" % (RHEL_IMAGE, RHEL_TAG),
 			command="sleep infinity",
@@ -230,7 +201,93 @@ def run_container(docker_client, name, labels, network, volumes):
 			pytest.fail("timed out after %d s: %s\n%s" % (timeout, cmd, out))
 		return result.exit_code, out
 
-	return container, run
+	try:
+		yield run
+	finally:
+		try:
+			container.remove(force=True)
+		except Exception as e:
+			print("Failed to remove FIPS test container %s: %s" % (name, e))
+
+
+def build_package(stack, docker_client, labels, network, packages):
+	"""
+	Builds the el9 package and the FIPS probe into packages, the same steps as
+	the release's el9 build.
+	"""
+	volumes = {ROOT: {"bind": "/asbench-src", "mode": "ro"},
+		packages: {"bind": "/packages", "mode": "rw"}}
+	if os.path.isfile(os.path.join(ROOT, ".git")):
+		# a git worktree: its .git file points into the main repository's git
+		# directory, which the build's git describe needs
+		common = subprocess.run(["git", "-C", ROOT, "rev-parse",
+			"--path-format=absolute", "--git-common-dir"], check=True,
+			capture_output=True, text=True, timeout=60).stdout.strip()
+		volumes[common] = {"bind": common, "mode": "ro"}
+
+	build = stack.enter_context(rhel_container(docker_client, "build", labels,
+			network, volumes))
+	# a script of its own, so that set -e stops it at the first failure: bash
+	# ignores -e in a command list joined with || or &&
+	rc, out = build("cat > /tmp/build.sh <<'EOF'\n"
+			"set -euo pipefail\n"
+			"cp -a /asbench-src /build\n"
+			"cd /build\n"
+			"source .github/bin/install_deps.sh\n"
+			"install_deps_el9\n"
+			# install_libuv leaves the shell in /
+			"cd /build\n"
+			# the copy isn't owned by root, which git otherwise refuses
+			"git config --global --add safe.directory '*'\n"
+			"export ENV_DISTRO=el9 BUILD_DISTRO=el9 BUILD_VERSION=" +
+				PACKAGE_VERSION + "\n"
+			"source .github/bin/build_package.sh\n"
+			"build_packages\n"
+			"cp /tmp/output/el9/*.rpm /packages/\n"
+			"gcc -o /packages/fips_probe /build/src/test/fips/fips_probe.c "
+				"-lcrypto\n"
+			"chmod a+r /packages/*\n"
+			"EOF\n"
+			# bounded inside, so that the tail still runs on a timeout
+			"timeout 900 bash /tmp/build.sh >/tmp/build.log 2>&1; rc=$?\n"
+			"[ $rc -eq 0 ] || tail -60 /tmp/build.log\n"
+			"exit $rc", timeout=960)
+	assert(rc == 0), "building the el9 package failed:\n%s" % out
+
+
+def install_package(stack, docker_client, labels, network, packages, work):
+	"""
+	A clean client container with the el9 package installed, and the version
+	of openssl-libs it came with. Its OpenSSL is the image's, as a user's host
+	would be, and installing the package must not change it.
+	"""
+	run = stack.enter_context(rhel_container(docker_client, "client", labels,
+			network, {packages: {"bind": "/packages", "mode": "ro"},
+				work: {"bind": "/certs", "mode": "ro"}}))
+	rc, image_openssl = run("rpm -q openssl-libs")
+	assert(rc == 0), image_openssl
+	rc, out = run("timeout 300 dnf -y install --setopt=install_weak_deps=False "
+			"/packages/aerospike-asbench-*.rpm >/tmp/install.log 2>&1 || "
+			"{ tail -40 /tmp/install.log; exit 1; }", timeout=360)
+	assert(rc == 0), "installing the el9 package failed:\n%s" % out
+	return run, image_openssl.strip()
+
+
+def add_users(stack, server, port):
+	"""
+	Creates the PKI and password users, and returns a client logged in as the
+	password user, to read back what the tests write.
+	"""
+	admin = enterprise.connect(port, server, "admin", "admin")
+	try:
+		admin.admin_create_user(PKI_USER, "unused-" + PASSWORD, ["read-write"])
+		admin.admin_create_user(PASSWORD_USER, PASSWORD, ["read-write"])
+	finally:
+		admin.close()
+
+	reader = enterprise.connect(port, server, PASSWORD_USER, PASSWORD)
+	stack.callback(reader.close)
+	return reader
 
 
 @pytest.fixture(scope="module")
@@ -240,17 +297,20 @@ def cluster():
 	clean RHEL 9 container that keeps its own OpenSSL, and a TLS Enterprise node
 	that requires client certificates.
 	"""
-	key = feature_key()
+	key = enterprise.feature_key("FIPS tests")
 	docker_client = docker.from_env()
 	remove_leftovers(docker_client)
 	labels = {OWNER_LABEL: str(os.getpid())}
-	work = tempfile.mkdtemp(prefix="asbench-fips-")
-	packages = tempfile.mkdtemp(prefix="asbench-fips-pkg-")
-	cleanups = []
 
-	try:
+	# closes everything in reverse, and keeps going when a step fails
+	with contextlib.ExitStack() as stack:
+		work = tempfile.mkdtemp(prefix="asbench-fips-")
+		stack.callback(shutil.rmtree, work, ignore_errors=True)
+		packages = tempfile.mkdtemp(prefix="asbench-fips-pkg-")
+		stack.callback(shutil.rmtree, packages, ignore_errors=True)
 		os.chmod(work, 0o755)
 		os.chmod(packages, 0o777)
+
 		make_certs(work)
 		port = free_port()
 		write(os.path.join(work, "aerospike.conf"), SERVER_CONF.format(
@@ -258,90 +318,21 @@ def cluster():
 
 		network = docker_client.networks.create("asbench-fips-%d" % os.getpid(),
 				labels=labels)
-		cleanups.append(network.remove)
+		stack.callback(quietly, network.remove, "network")
+		enterprise.pull(docker_client, RHEL_IMAGE, RHEL_TAG)
 
-		for image, tag in ((SERVER_IMAGE, SERVER_TAG), (RHEL_IMAGE, RHEL_TAG)):
-			try:
-				docker_client.images.get("%s:%s" % (image, tag))
-			except Exception:
-				docker_client.images.pull(image, tag=tag)
-
-		server = docker_client.containers.run(
-				"%s:%s" % (SERVER_IMAGE, SERVER_TAG),
-				command="/usr/bin/asd --foreground --config-file "
-					"/opt/work/aerospike.conf",
-				name="asbench-fips-server-%d" % os.getpid(),
-				ports={"%d/tcp" % port: ("127.0.0.1", port)},
-				volumes={work: {"bind": "/opt/work", "mode": "ro"}},
-				environment={"FEATURES": key},
-				labels=labels,
-				network=network.name,
-				detach=True)
-		cleanups.append(lambda: server.remove(force=True))
-
-		# the package build, the same steps as the release's el9 build
-		volumes = {ROOT: {"bind": "/asbench-src", "mode": "ro"},
-			packages: {"bind": "/packages", "mode": "rw"}}
-		if os.path.isfile(os.path.join(ROOT, ".git")):
-			# a git worktree: its .git file points into the main repository's
-			# git directory, which the build's git describe needs
-			common = subprocess.run(["git", "-C", ROOT, "rev-parse",
-				"--path-format=absolute", "--git-common-dir"], check=True,
-				capture_output=True, text=True, timeout=60).stdout.strip()
-			volumes[common] = {"bind": common, "mode": "ro"}
-		builder, build = run_container(docker_client, "build", labels,
-				network.name, volumes)
-		cleanups.append(lambda: builder.remove(force=True))
-		# a script of its own, so that set -e stops it at the first failure:
-		# bash ignores -e in a command list joined with || or &&
-		rc, out = build("cat > /tmp/build.sh <<'EOF'\n"
-				"set -euo pipefail\n"
-				"cp -a /asbench-src /build\n"
-				"cd /build\n"
-				"source .github/bin/install_deps.sh\n"
-				"install_deps_el9\n"
-				# install_libuv leaves the shell in /
-				"cd /build\n"
-				# the copy isn't owned by root, which git otherwise refuses
-				"git config --global --add safe.directory '*'\n"
-				"export ENV_DISTRO=el9 BUILD_DISTRO=el9 BUILD_VERSION=" +
-					PACKAGE_VERSION + "\n"
-				"source .github/bin/build_package.sh\n"
-				"build_packages\n"
-				"cp /tmp/output/el9/*.rpm /packages/\n"
-				"gcc -o /packages/fips_probe /build/src/test/fips/fips_probe.c "
-					"-lcrypto\n"
-				"chmod a+r /packages/*\n"
-				"EOF\n"
-				# bounded inside, so that the tail still runs on a timeout
-				"timeout 900 bash /tmp/build.sh >/tmp/build.log 2>&1; rc=$?\n"
-				"[ $rc -eq 0 ] || tail -60 /tmp/build.log\n"
-				"exit $rc", timeout=960)
-		assert(rc == 0), "building the el9 package failed:\n%s" % out
-
-		admin = connect(port, server, "admin", "admin")
-		admin.admin_create_user(PKI_USER, "unused-" + PASSWORD, ["read-write"])
-		admin.admin_create_user(PASSWORD_USER, PASSWORD, ["read-write"])
-		admin.close()
-		reader = connect(port, server, PASSWORD_USER, PASSWORD)
-		cleanups.append(reader.close)
+		# the node starts while the package builds
+		server = stack.enter_context(enterprise.node(docker_client,
+				"asbench-fips-server-%d" % os.getpid(), work, "/opt/work", [port],
+				key, labels, network=network.name))
+		build_package(stack, docker_client, labels, network.name, packages)
+		reader = add_users(stack, server, port)
 
 		server.reload()
 		server_ip = server.attrs["NetworkSettings"]["Networks"][network.name][
 			"IPAddress"]
-
-		# the client container is clean, as a user's host would be. Its OpenSSL
-		# is the image's, and installing the package must not change it.
-		client, run = run_container(docker_client, "client", labels,
-				network.name, {packages: {"bind": "/packages", "mode": "ro"},
-					work: {"bind": "/certs", "mode": "ro"}})
-		cleanups.append(lambda: client.remove(force=True))
-		rc, image_openssl = run("rpm -q openssl-libs")
-		assert(rc == 0), image_openssl
-		rc, out = run("timeout 300 dnf -y install --setopt=install_weak_deps=False "
-				"/packages/aerospike-asbench-*.rpm >/tmp/install.log 2>&1 || "
-				"{ tail -40 /tmp/install.log; exit 1; }", timeout=360)
-		assert(rc == 0), "installing the el9 package failed:\n%s" % out
+		run, image_openssl = install_package(stack, docker_client, labels,
+				network.name, packages, work)
 
 		def tls(key="%s-key.pem" % PKI_USER):
 			return ("-h %s:%s:%d --tls-enable --tls-cafile /certs/ca.pem "
@@ -359,15 +350,7 @@ def cluster():
 			return len(reader.query(NAMESPACE, set_name).results())
 
 		yield types.SimpleNamespace(run=run, asbench=asbench, records=records,
-				image_openssl=image_openssl.strip())
-	finally:
-		for cleanup in reversed(cleanups):
-			try:
-				cleanup()
-			except Exception as e:
-				print("FIPS test cleanup failed:", e)
-		shutil.rmtree(work, ignore_errors=True)
-		shutil.rmtree(packages, ignore_errors=True)
+				image_openssl=image_openssl)
 
 
 def test_forced_fips_mode_is_enforced(cluster):

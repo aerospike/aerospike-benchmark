@@ -7,56 +7,19 @@ import shutil
 import string
 import subprocess
 import tempfile
-import time
 import types
 import uuid
 
-import aerospike
 import pytest
 
+import enterprise
 import lib
 from conftest import CONNECT_FAILED, make_ca, make_cert, write
 
 ROOT = lib.absolute_path("../../..")
 ASBENCH = os.path.join(ROOT, "test_target", "asbench")
-# the first release whose nodes accept TLS 1.3 (SERVER-2417)
-SERVER_IMAGE = "aerospike/aerospike-server-enterprise"
-SERVER_TAG = "8.2.1.0"
-SERVER_READY_TIMEOUT = 60
 TLS_NAME = "asbench-tls"
 KEYS = 100
-
-
-def feature_key():
-	key = "".join(os.environ.get("FEATKEY", "").split())
-
-	if not key:
-		if os.environ.get("CI"):
-			pytest.fail("FEATKEY must be set in CI: export FEATKEY=$(base64 < "
-					"features.conf)")
-		pytest.skip("FEATKEY is not set: export FEATKEY=$(base64 < "
-				"features.conf) to run the TLS tests")
-
-	return key
-
-
-def connect(port, container):
-	"""
-	A harness client on the node's clear-text port, once the node is up.
-	"""
-	deadline = time.time() + SERVER_READY_TIMEOUT
-
-	while True:
-		try:
-			client = aerospike.client({"hosts": [("127.0.0.1", port)]}).connect()
-			client.info_all("namespaces")
-			return client
-		except Exception:
-			lib._check_container_running(container)
-			if time.time() > deadline:
-				raise RuntimeError("TLS test node on port %d is not ready:\n%s" %
-						(port, container.logs().decode(errors="replace")))
-		time.sleep(0.5)
 
 
 @pytest.fixture(scope="module")
@@ -78,13 +41,11 @@ def node(certs, protocols):
 	A single Enterprise node whose TLS service port accepts only protocols,
 	with a clear-text port for the harness client.
 	"""
-	key = feature_key()
+	key = enterprise.feature_key("TLS tests")
 	port = lib._pick_base_port()
 	tls_port = port + 1
 	name = "asbench-tls-%d" % port
 	work = lib.mount_dir(name)
-	container = None
-	client = None
 
 	try:
 		for file in ["server.pem", "server-key.pem"]:
@@ -99,35 +60,17 @@ def node(certs, protocols):
 
 		lib._remove_stale_containers()
 
-		try:
-			lib.DOCKER_CLIENT.images.get("%s:%s" % (SERVER_IMAGE, SERVER_TAG))
-		except Exception:
-			lib.DOCKER_CLIENT.images.pull(SERVER_IMAGE, tag=SERVER_TAG)
-
-		container = lib.DOCKER_CLIENT.containers.run(
-				"%s:%s" % (SERVER_IMAGE, SERVER_TAG),
-				command="/usr/bin/asd --foreground --config-file "
-					"%s/aerospike.conf" % lib.CONTAINER_DIR,
-				name=name,
-				ports={"%d/tcp" % port: ("127.0.0.1", port),
-					"%d/tcp" % tls_port: ("127.0.0.1", tls_port)},
-				volumes={work: {"bind": lib.CONTAINER_DIR, "mode": "ro"}},
-				environment={"FEATURES": key},
-				labels={lib.CONTAINER_LABEL: name,
-					lib.CONTAINER_OWNER_LABEL: str(os.getpid())},
-				detach=True)
-
-		client = connect(port, container)
-		yield types.SimpleNamespace(tls_port=tls_port, client=client,
-				ca=certs.ca)
-	finally:
-		if client is not None:
-			client.close()
-		if container is not None:
+		with enterprise.node(lib.DOCKER_CLIENT, name, work, lib.CONTAINER_DIR,
+				[port, tls_port], key, {lib.CONTAINER_LABEL: name,
+					lib.CONTAINER_OWNER_LABEL: str(os.getpid())}) as container:
+			client = enterprise.connect(port, container,
+					ready=lambda c: c.info_all("namespaces") is not None)
 			try:
-				container.remove(force=True)
-			except Exception as e:
-				print("Failed to remove TLS test node:", e)
+				yield types.SimpleNamespace(tls_port=tls_port, client=client,
+						ca=certs.ca)
+			finally:
+				client.close()
+	finally:
 		shutil.rmtree(work, ignore_errors=True)
 
 
