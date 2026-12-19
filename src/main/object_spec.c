@@ -152,6 +152,15 @@ _as_orderedmap_merge(const as_val* key, const as_val* value, void* udata)
 	return true;
 }
 
+LOCAL_HELPER bool
+_keep_iterating(const as_val* key, const as_val* value, void* udata)
+{
+	(void) key;
+	(void) value;
+	(void) udata;
+	return true;
+}
+
 LOCAL_HELPER as_val*
 _as_val_copy(const as_val* val)
 {
@@ -2149,6 +2158,15 @@ _gen_random_map(const struct bin_spec_s* bin_spec, as_random* random,
 			as_orderedmap_set(map, key, val);
 		}
 	}
+
+	// A map that was set out of order keeps some entries in a hold table
+	// (with more than 1000 entries), which its first iteration merges into
+	// its main table, freeing the old one. Serializing the map iterates it, so
+	// a stage's fixed records, which the event loops of an async stage share,
+	// would be merged by whichever threads serialize them first, and two at
+	// once would free the same table. Merge it here, on the thread that built
+	// it, so that serializing it only reads it.
+	as_orderedmap_foreach(map, _keep_iterating, NULL);
 
 	return (as_val*) map;
 }
