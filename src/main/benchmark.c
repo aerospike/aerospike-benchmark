@@ -450,12 +450,17 @@ init_tdata(const args_t* args, cdata_t* cdata, thr_coord_t* coord,
 	p->remove.commit_level = args->write_commit_level;
 	p->remove.durable_delete = args->durable_deletes;
 
-	// a batch delete is a batch write of nil bins, so batch writes and
-	// deletes both take these per record from batch_write. Each record's
-	// TTL is set in its operations.
+	// batch writes, and batch deletes of some bins (DB with --write-bins),
+	// take these per record from batch_write. Each record's TTL is set in its
+	// operations.
 	p->batch_write.key = args->key;
 	p->batch_write.commit_level = args->write_commit_level;
 	p->batch_write.durable_delete = args->durable_deletes;
+
+	// batch record deletes take these per record from batch_remove
+	p->batch_remove.key = args->key;
+	p->batch_remove.commit_level = args->write_commit_level;
+	p->batch_remove.durable_delete = args->durable_deletes;
 
 	p->batch.base.socket_timeout = args->read_socket_timeout;
 	p->batch.base.total_timeout = args->read_total_timeout;
