@@ -1,8 +1,7 @@
 # The test dependencies, by version. requirements.txt pins these and everything
-# they need, by hash, for Python 3.11 and later. CI tests 3.11 and 3.14, the
-# newest the aerospike client has wheels for. After a change here, regenerate
-# it with uv:
-#   uv pip compile requirements.in --universal --python-version 3.11 \
+# they need, by hash, for Python 3.14, which CI tests on: the newest the
+# aerospike client has wheels for. After a change here, regenerate it with uv:
+#   uv pip compile requirements.in --universal --python-version 3.14 \
 #       --generate-hashes -o requirements.txt
 aerospike==18.1.0
 docker==7.1.0
