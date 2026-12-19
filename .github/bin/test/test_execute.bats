@@ -11,40 +11,23 @@
 #
 # Set EXPECTED_VERSION to verify a package built from a revision other than
 # the checkout the tests run from; it still has to agree with the VERSION
-# file on MAJOR.MINOR.PATCH.
+# file on MAJOR.MINOR.PATCH. Set EXPECTED_PACKAGE to deb or rpm to fail, not
+# skip, the OpenSSL checks when asbench wasn't installed from that package.
 
 setup() {
   REPO_ROOT="$(cd "$BATS_TEST_DIRNAME/../../.." && pwd)"
   VERSION_FILE="$REPO_ROOT/VERSION"
   load "$BATS_TEST_DIRNAME/version_lib.sh"
+  load "$BATS_TEST_DIRNAME/openssl_lib.sh"
 }
 
-installed_with() {
-  if command -v dpkg-query >/dev/null && dpkg-query -W aerospike-asbench >/dev/null 2>&1; then
-    echo deb
-  elif command -v rpm >/dev/null && rpm -q aerospike-asbench >/dev/null 2>&1; then
-    echo rpm
-  fi
-}
-
-loaded_openssl() {
-  ldd "$(readlink -f "$(command -v asbench)")" | awk '$1 ~ /^lib(ssl|crypto)\.so/ { print $1, $3 }'
-}
-
-owning_package() {
-  local file
-  file="$(readlink -f "$1")"
-  case "$(installed_with)" in
-    deb) dpkg-query -S "$file" | cut -d: -f1 ;;
-    rpm) rpm -qf --qf '%{NAME}\n' "$file" ;;
-  esac
-}
-
-declared_dependencies() {
-  case "$(installed_with)" in
-    deb) dpkg-query -W -f='${Depends}' aerospike-asbench | tr ',|' '\n\n' | sed -E 's/\(.*\)//; s/^ +//; s/ +$//' ;;
-    rpm) rpm -q --requires aerospike-asbench | awk '{ print $1 }' ;;
-  esac
+# Skips where asbench wasn't installed from a package, as on macOS and in the
+# Docker shim. With EXPECTED_PACKAGE set, as on the Linux legs, fails instead.
+require_package() {
+  local rc=0
+  installed_from_package || rc=$?
+  [ "$rc" -ne 2 ] || return 1
+  [ "$rc" -eq 0 ] || skip "asbench was not installed from a deb or rpm"
 }
 
 @test "can run asbench" {
@@ -71,7 +54,7 @@ declared_dependencies() {
 }
 
 @test "asbench loads OpenSSL from a host package" {
-  [ -n "$(installed_with)" ] || skip "asbench was not installed from a deb or rpm"
+  require_package
 
   run loaded_openssl
   echo "$output"
@@ -89,7 +72,7 @@ declared_dependencies() {
 }
 
 @test "the asbench package declares the OpenSSL it loads" {
-  [ -n "$(installed_with)" ] || skip "asbench was not installed from a deb or rpm"
+  require_package
 
   local declared loaded
   declared="$(declared_dependencies)"

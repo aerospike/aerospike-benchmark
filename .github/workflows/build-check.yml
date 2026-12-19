@@ -63,10 +63,24 @@ jobs:
           sudo "/tmp/bats-core-${BATS_VERSION}/install.sh" /usr/local
           bats --version
 
-      - name: Test pkg_release.sh and version_lib.sh
+      # Dependabot rewrites the uses: SHAs but not the gh-workflows-ref inputs,
+      # which must name the same commit, or the signing and deploy scripts run
+      # from another one.
+      - name: Assert gh-workflows-ref matches the shared workflows' commit
         run: |
           set -euo pipefail
-          bats .github/bin/test/pkg_release.bats .github/bin/test/version_lib.bats
+          f=.github/workflows/build-and-release.yml
+          uses=$(grep -oE 'reusable_(sign-mac-artifacts|sign-artifacts|deploy-artifacts|create-release-bundle)\.yaml@[0-9a-f]{40}' "$f" | sed 's/.*@//' | sort -u)
+          refs=$(grep -oE 'gh-workflows-ref: "[0-9a-f]{40}"' "$f" | grep -oE '[0-9a-f]{40}' | sort -u)
+          [ -n "$uses" ] && [ -n "$refs" ] || { echo "::error::found no shared workflow commit in $f" >&2; exit 1; }
+          [ "$uses" = "$refs" ] || { echo "::error::gh-workflows-ref ($refs) differs from the shared workflow commit ($uses)" >&2; exit 1; }
+          echo "OK: gh-workflows-ref is $refs"
+
+      - name: Test pkg_release.sh, version_lib.sh and build_package.sh's hardening check
+        run: |
+          set -euo pipefail
+          bats .github/bin/test/pkg_release.bats .github/bin/test/version_lib.bats \
+            .github/bin/test/build_package.bats
 
       # The .deb/.rpm legs below only count that a package appeared; nothing
       # asserts the NAME. Assert it here, where the expected name is derived

@@ -500,12 +500,15 @@ DEFINE_FAILING_TCASE(test_trailing_comma, "I,", "dangling ',' after the last bin
 DEFINE_FAILING_TCASE(test_trailing_comma_space, "I, ", "dangling ',' after the last bin");
 DEFINE_FAILING_TCASE(test_trailing_comma_named, "a=I,", "dangling ',' after the last bin");
 DEFINE_FAILING_TCASE(test_trailing_comma_after_list, "I, [I],", "dangling ',' after the last bin");
-// more than 8 bins outgrow the parser's stack buffer, which a parse error
-// used to free twice
+// more than 8 bins outgrow the parser's stack buffer; guards a parse error
+// freeing that buffer twice
 DEFINE_FAILING_TCASE(test_many_bins_trailing_comma,
 		"I1, I2, I3, I4, S1, S2, S3, S4, D, b,", "dangling ',' after the last bin");
 DEFINE_FAILING_TCASE(test_many_bins_no_commas,
 		"I1, I2, I3, I4, S1, S2, S3, S4, D, b B1", "need commas separating tokens");
+// a complete list bin followed by garbage, whose error must free the list
+DEFINE_FAILING_TCASE(test_list_then_garbage, "[S5, I] x",
+		"need commas separating tokens");
 
 
 /*
@@ -548,6 +551,33 @@ _nested_spec(uint32_t depth, bool maps)
 	return str;
 }
 
+// depth levels alternating lists and maps with I4 keys, around an I4: lists
+// and maps count toward the same depth
+static char*
+_mixed_nested_spec(uint32_t depth)
+{
+	char* str = cf_malloc(depth * 5 + 3);
+	char* p = str;
+
+	for (uint32_t i = 0; i < depth; i++) {
+		const char* open = i % 2 == 0 ? "[" : "{I4:";
+		size_t len = strlen(open);
+
+		memcpy(p, open, len);
+		p += len;
+	}
+
+	memcpy(p, "I4", 2);
+	p += 2;
+
+	for (uint32_t i = depth; i > 0; i--) {
+		*p++ = (i - 1) % 2 == 0 ? ']' : '}';
+	}
+
+	*p = '\0';
+	return str;
+}
+
 // generating, printing and freeing a value recurse once per level
 START_TEST(test_nested_lists_max_depth)
 {
@@ -585,7 +615,24 @@ START_TEST(test_nested_maps_too_deep)
 }
 END_TEST
 
-// a workload file with this once exhausted the stack
+START_TEST(test_nested_mixed_max_depth)
+{
+	char* str = _mixed_nested_spec(OBJ_SPEC_MAX_DEPTH);
+	_test_valid(str, str, NULL, 0);
+	cf_free(str);
+}
+END_TEST
+
+START_TEST(test_nested_mixed_too_deep)
+{
+	struct obj_spec_s o;
+	char* str = _mixed_nested_spec(OBJ_SPEC_MAX_DEPTH + 1);
+	ck_assert_int_ne(obj_spec_parse(&o, str), 0);
+	cf_free(str);
+}
+END_TEST
+
+// parsing stops at the first level past the limit, however deep the spec goes
 START_TEST(test_nested_far_too_deep)
 {
 	struct obj_spec_s o;
@@ -1263,6 +1310,7 @@ obj_spec_suite(void)
 	tcase_add_ftest(tc_multi_bins, test_trailing_comma_after_list);
 	tcase_add_ftest(tc_multi_bins, test_many_bins_trailing_comma);
 	tcase_add_ftest(tc_multi_bins, test_many_bins_no_commas);
+	tcase_add_ftest(tc_multi_bins, test_list_then_garbage);
 	suite_add_tcase(s, tc_multi_bins);
 
 	tc_nested = tcase_create("Nested lists/maps");
@@ -1280,6 +1328,8 @@ obj_spec_suite(void)
 	tcase_add_test(tc_nested, test_nested_maps_max_depth);
 	tcase_add_test(tc_nested, test_nested_lists_too_deep);
 	tcase_add_test(tc_nested, test_nested_maps_too_deep);
+	tcase_add_test(tc_nested, test_nested_mixed_max_depth);
+	tcase_add_test(tc_nested, test_nested_mixed_too_deep);
 	tcase_add_test(tc_nested, test_nested_far_too_deep);
 	suite_add_tcase(s, tc_nested);
 

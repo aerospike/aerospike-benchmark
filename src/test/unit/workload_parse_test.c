@@ -84,7 +84,7 @@ START_TEST(cdt_reads_writes_flags)
 END_TEST
 
 // a delete is a write of nil bins, so RUD records writes even with no write
-// share; it crashed asbench with --latency (TOOLS-4720)
+// share, and needs the write histograms with --latency (TOOLS-4720)
 START_TEST(rud_always_writes)
 {
 	workload_t w;

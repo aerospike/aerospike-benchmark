@@ -138,6 +138,7 @@ START_TEST(test_name) \
 	\
 	for (uint32_t i = 0; i < expected.n_stages; i++) { \
 		obj_spec_free(&expected.stages[i].obj_spec); \
+		obj_spec_free(&expected.stages[i].udf_fn_args); \
 	} \
 	remove(TMP_FILE_LOC "/test.yml"); \
 } \

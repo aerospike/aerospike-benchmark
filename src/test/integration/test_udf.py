@@ -1,5 +1,4 @@
 
-import re
 
 import pytest
 
@@ -271,14 +270,9 @@ def test_const_fixed_map_async():
 	lib.check_for_range(0, 100, check_bin)
 
 
-UDF_STATS = re.compile(r"\budf\(tps=\d+ \(hit=(\d+) miss=\d+\) timeouts=(\d+) "
-		r"errors=(\d+)\)")
-
-
-# TOOLS-4578: the client destroys an async UDF's return value after the
-# listener returns, and asbench destroyed it too, so an async UDF that returned
-# a value corrupted the heap and asbench aborted. The first case is the
-# ticket's command.
+# Guards TOOLS-4578: the client destroys an async UDF's return value after the
+# listener returns, so a listener that also destroys it corrupts the heap and
+# asbench aborts. The first case is the ticket's command.
 @pytest.mark.parametrize("mode", [
 	["--batch-write-size", "5", "--batch-read-size", "25", "--async"],
 	["--async"],
@@ -293,6 +287,6 @@ def test_udf_returning_a_value(mode):
 			do_reset=False)
 
 	assert(rc == 0), out
-	stats = [tuple(int(n) for n in m) for m in UDF_STATS.findall(out)]
-	assert(sum(hits for hits, timeouts, errors in stats) > 0), out
-	assert(sum(errors for hits, timeouts, errors in stats) == 0), out
+	udfs = lib.udf_totals(out)
+	assert(udfs.hits > 0), out
+	assert(udfs.errors == 0), out

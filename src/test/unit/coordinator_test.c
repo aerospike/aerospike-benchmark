@@ -127,7 +127,7 @@ END_TEST
 
 /*
  * TOOLS-4613: the warning for keys written or deleted past --keys counts the
- * keys that the workers' loops in transaction.c actually overrun by
+ * keys that the workers' loops in transaction.c overrun by
  */
 START_TEST(test_keys_past_range_examples)
 {
@@ -138,10 +138,10 @@ START_TEST(test_keys_past_range_examples)
 	// batch of 10 writes 18 to 27
 	ck_assert_uint_eq(_keys_past_range(20, 10, 16, false), 8);
 	// the same keys in batches of 2: every share is 1 or 2 keys, and the last
-	// is 2, so nothing runs past (the old checks warned)
+	// is 2, so nothing runs past, and there's no warning
 	ck_assert_uint_eq(_keys_past_range(20, 2, 16, false), 0);
 	// 1000 keys in 16 shares of 62 or 63, the last 63, which batches of 7
-	// fill exactly (the old checks warned)
+	// fill exactly, so there's no warning
 	ck_assert_uint_eq(_keys_past_range(1000, 7, 16, false), 0);
 	ck_assert_uint_eq(_keys_past_range(1000, 8, 16, false), 1);
 	// async, one thread works through all the keys
@@ -153,9 +153,11 @@ END_TEST
 
 
 /*
- * the keys past key_end that the linear write and delete loops in
- * transaction.c touch: each thread works through its share in steps of the
- * batch size while it is short of its share's end
+ * A model of the linear write and delete loops in transaction.c, over the real
+ * _calculate_subrange(): the keys past key_end they touch. Each thread works
+ * through its share in steps of the batch size while it is short of its
+ * share's end. test_linear.py and test_delete.py check the real loops against
+ * a server.
  */
 static uint64_t
 _run_keys_past_range(uint64_t key_start, uint64_t n_keys, uint32_t batch_size,

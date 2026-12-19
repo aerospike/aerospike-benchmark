@@ -34,8 +34,8 @@ function assert_system_openssl() {
 		fi
 	done
 
-	# awk rather than grep: grep exits 1 when nothing matches, and under pipefail
-	# that stopped the el8 build, where asbench links OpenSSL 1.1
+	# awk rather than grep: grep exits 1 when nothing matches, which pipefail
+	# turns into a silent stop on el8, where asbench links OpenSSL 1.1
 	local above_floor
 	above_floor=$(objdump -T target/asbench |
 		awk 'match($0, /OPENSSL_3\.[0-9]+/) { v = substr($0, RSTART, RLENGTH); split(v, p, "."); if (p[2] > 0) print v }' |
@@ -51,20 +51,29 @@ function assert_system_openssl() {
 	return $fail
 }
 
-# Fails unless asbench is position independent, resolves and write-protects its
-# relocations at startup, has a stack that can't be executed, and has stack
-# protection and fortified libc calls, and unless each library it links from
-# source has stack protection too. Ubuntu's compiler adds most of these by
-# default; EL's, Amazon Linux's and Debian's don't, so the Makefile and
-# install_deps.sh set them.
+# Fails unless:
+# - asbench is position independent;
+# - it resolves and write-protects its relocations at startup (full RELRO);
+# - its stack can't be executed;
+# - asbench's own objects have stack protection and fortified libc calls;
+# - each library it links from source references stack protection.
+# Ubuntu's compiler adds most of these by default. EL's, Amazon Linux's and
+# Debian's don't, so the Makefile and install_deps.sh set them.
+#
+# A library passes when any of its members has stack protection. Inside
+# libaerospike.a, Lua and mod-lua don't have it (see the Makefile's hardening
+# comment), so this check doesn't cover them. Once CLIENT-6326 is fixed, check
+# each compilation unit instead.
 function assert_hardening() {
 	local bin="target/asbench"
-	local header segments dynamic symbols lib fail=0
+	local header segments dynamic own lib fail=0
 
 	header=$(readelf -hW "$bin")
 	segments=$(readelf -lW "$bin")
 	dynamic=$(readelf -dW "$bin")
-	symbols=$(readelf --dyn-syms -W "$bin")
+	# asbench's own objects: the libraries it links bring their own references
+	# to these symbols, whatever asbench's own flags are
+	own=$(nm -u target/obj/*.o)
 
 	# here-strings, not pipes: under pipefail, grep -q exiting on the first
 	# match can kill the writer with SIGPIPE and fail the check
@@ -80,12 +89,12 @@ function assert_hardening() {
 		echo "asbench's stack is executable" >&2
 		fail=1
 	fi
-	if ! grep -q __stack_chk_fail <<<"$symbols"; then
-		echo "asbench has no stack protection" >&2
+	if ! grep -q __stack_chk_fail <<<"$own"; then
+		echo "asbench's own code has no stack protection" >&2
 		fail=1
 	fi
-	if ! grep -qE '__[a-z0-9_]+_chk\b' <<<"$symbols"; then
-		echo "asbench has no fortified libc calls (_FORTIFY_SOURCE)" >&2
+	if ! grep -qE '__[a-z0-9_]+_chk\b' <<<"$own"; then
+		echo "asbench's own code has no fortified libc calls (_FORTIFY_SOURCE)" >&2
 		fail=1
 	fi
 

@@ -433,7 +433,7 @@ cleanup:
 
     if (result != 0)
     {
-        free(h);
+        hdr_close(h);
     }
     else if (NULL == *histogram)
     {
@@ -442,7 +442,7 @@ cleanup:
     else
     {
         hdr_add(*histogram, h);
-        free(h);
+        hdr_close(h);
     }
 
     return result;
@@ -534,7 +534,7 @@ cleanup:
 
     if (result != 0)
     {
-        free(h);
+        hdr_close(h);
     }
     else if (NULL == *histogram)
     {
@@ -543,7 +543,7 @@ cleanup:
     else
     {
         hdr_add(*histogram, h);
-        free(h);
+        hdr_close(h);
     }
 
     return result;
@@ -636,7 +636,7 @@ cleanup:
 
     if (result != 0)
     {
-        free(h);
+        hdr_close(h);
     }
     else if (NULL == *histogram)
     {
@@ -645,7 +645,7 @@ cleanup:
     else
     {
         hdr_add(*histogram, h);
-        free(h);
+        hdr_close(h);
     }
 
     return result;
