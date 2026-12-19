@@ -672,8 +672,11 @@ print_usage(const char* program)
 	printf("   -w RR,80     : Random read/replace workload with 80%% reads and 20%% writes.\n");
 	printf("   -w RUF,20,40 : Random read/update/udf workload with 20%% reads, 40%% writes, and 40%% UDF calls.\n");
 	printf("                  Note: -ufn and -upn are required in this mode.\n");
-	printf("   -w DB        : Bin delete workload.\n");
+	printf("   -w DB        : Linear delete workload, deleting each key in the key range with a\n");
+	printf("                  record delete. With --write-bins it deletes only those bins, by\n");
+	printf("                  writing them as nil.\n");
 	printf("   -w RUD,20,40 : Random read/update/delete workload with 20%% reads, 40%% writes, and 40%% deletes.\n");
+	printf("                  The deletes are record deletes.\n");
 	printf("   -w C,80,100,10   : Random CDT (list/map) workload with 80%% reads. Each write appends the\n");
 	printf("                      generated list (list_append_items) or puts the generated map\n");
 	printf("                      (map_put_items) into every list/map bin of the object spec, then\n");
@@ -725,7 +728,7 @@ print_usage(const char* program)
 	printf("   Batch deletes require Aerospike server 6.0 or newer.\n");
 	printf("   Enable batch delete mode with number of records to process in each batch delete call.\n");
 	printf("   batch delete mode uses batch operations for delete transactions.\n");
-	printf("   Batch delete mode is valid only for RUD and BD workloads. Batch delete mode is disabled by default.\n");
+	printf("   Batch delete mode is valid only for RUD and DB workloads. Batch delete mode is disabled by default.\n");
 	printf("   batch-delete-size takes precedence over batch-size.\n");
 	printf("\n");
 
@@ -2573,9 +2576,10 @@ _load_defaults_post(args_t* args)
 			stage->workload_str = strdup("RU");
 		}
 
+		// on success the stages are valid. On failure they are already freed
+		// and invalid, so _free_args() doesn't free them again.
 		res = stages_set_defaults_and_parse(&args->stages, &args->stage_defs,
 				args);
-		args->stages.valid = true;
 		free_stage_defs(&args->stage_defs);
 	}
 

@@ -151,7 +151,9 @@ LOCAL_HELPER void _calculate_subrange(uint64_t key_start, uint64_t key_end,
 LOCAL_HELPER void _gen_key(uint64_t key_val, as_key* key, const cdata_t* cdata);
 LOCAL_HELPER as_record* _gen_record(uint64_t key_val, const cdata_t* cdata,
 		tdata_t* tdata, const stage_t* stage);
-LOCAL_HELPER as_record* _gen_nil_record(tdata_t* tdata);
+LOCAL_HELPER bool _deletes_records(const stage_t* stage);
+LOCAL_HELPER as_record* _gen_nil_record(tdata_t* tdata, const stage_t* stage);
+LOCAL_HELPER void _destroy_batch_records(as_batch_records* records);
 LOCAL_HELPER void _destroy_record(as_record* rec, const stage_t* stage);
 LOCAL_HELPER as_batch_records* _gen_batch_writes(const cdata_t* cdata,
 		tdata_t* tdata, const stage_t* stage, bool randomKeys, uint64_t key_start);
@@ -371,7 +373,15 @@ _write_record_sync(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord,
 	as_error err;
 
 	uint64_t start = cf_getus();
-	status = aerospike_key_put(&cdata->client, &err, &tdata->policies.write, key, rec);
+	if (rec == NULL) {
+		// a delete of the whole record
+		status = aerospike_key_remove(&cdata->client, &err,
+				&tdata->policies.remove, key);
+	}
+	else {
+		status = aerospike_key_put(&cdata->client, &err, &tdata->policies.write,
+				key, rec);
+	}
 	uint64_t end = cf_getus();
 
 	if (status == AEROSPIKE_OK) {
@@ -383,8 +393,9 @@ _write_record_sync(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord,
 	// Handle error conditions.
 	if (status == AEROSPIKE_ERR_RECORD_NOT_FOUND) {
 		// writes create a missing record (exists is IGNORE or
-		// CREATE_OR_REPLACE), so only a delete, a write of nil bins, finds no
-		// record. That is a miss, as for a read, not an error.
+		// CREATE_OR_REPLACE), so only a delete, a record delete or a write of
+		// nil bins, finds no record. That is a miss, as for a read, not an
+		// error.
 		cdata->write_miss_count++;
 	}
 	else if (status == AEROSPIKE_ERR_TIMEOUT) {
@@ -600,8 +611,17 @@ _write_record_async(as_key* key, as_record* rec, struct async_data_s* adata,
 	as_error err;
 
 	adata->start_time = cf_getus();
-	status = aerospike_key_put_async(&cdata->client, &err, &tdata->policies.write,
-			key, rec, _async_write_listener, adata, adata->ev_loop, NULL);
+	if (rec == NULL) {
+		// a delete of the whole record
+		status = aerospike_key_remove_async(&cdata->client, &err,
+				&tdata->policies.remove, key, _async_write_listener, adata,
+				adata->ev_loop, NULL);
+	}
+	else {
+		status = aerospike_key_put_async(&cdata->client, &err,
+				&tdata->policies.write, key, rec, _async_write_listener, adata,
+				adata->ev_loop, NULL);
+	}
 
 	if (status != AEROSPIKE_OK) {
 		// if the async call failed for any reason, call the callback directly
@@ -816,50 +836,54 @@ _gen_batch_deletes_sequential_keys(const cdata_t* cdata, tdata_t* tdata,
  * this function should only be called through its wrappers _gen_batch_deletes_random_keys
  * and _gen_batch_deletes_sequential_keys
  */
-// TODO: use as_batch_remove_reserve instead of as_batch_write_reserve
-// i.e. use batch remove instead of batch write
 LOCAL_HELPER as_batch_records*
-_gen_batch_deletes(const cdata_t* cdata, tdata_t* tdata,	
+_gen_batch_deletes(const cdata_t* cdata, tdata_t* tdata,
 		const stage_t* stage, bool randomKeys, uint64_t start_key)
 {
 	uint32_t batch_size = stage->batch_delete_size;
 	uint64_t key_val = start_key;
+	as_record* rec = _gen_nil_record(tdata, stage);
 
 	as_batch_records* batch = as_batch_records_create(batch_size);
 
 	for (uint32_t i = 0; i < batch_size; i++) {
-		as_record* rec = _gen_nil_record(tdata);
+		as_key* key;
 
-		as_batch_write_record* batch_write = as_batch_write_reserve(batch);
-		// set the batchwrite key value pointer to the address of its own
-		// value so that when the key is initialized, its value is stored
-		// in batch_write->key.value
-		batch_write->key.valuep = &batch_write->key.value;
+		if (rec == NULL) {
+			// a delete of the whole record
+			as_batch_remove_record* batch_remove = as_batch_remove_reserve(batch);
+			batch_remove->policy = &tdata->policies.batch_remove;
+			key = &batch_remove->key;
+		}
+		else {
+			as_batch_write_record* batch_write = as_batch_write_reserve(batch);
 
-		// set the batch write record policy to that of the stage
-		// for uniform behavior across the batch
-		batch_write->policy = &tdata->policies.batch_write;
+			// set the batch write record policy to that of the stage
+			// for uniform behavior across the batch
+			batch_write->policy = &tdata->policies.batch_write;
+
+			// write the nil bins as a series of bin-ops on the key
+			as_operations* op = as_operations_new(rec->bins.size);
+			op->ttl = rec->ttl;
+			op->gen = rec->gen;
+			for (uint32_t bin_idx = 0; bin_idx < rec->bins.size; bin_idx++) {
+				as_bin* bin = &rec->bins.entries[bin_idx];
+				as_operations_add_write(op, bin->name, bin->valuep);
+				as_val_reserve(bin->valuep);
+			}
+			batch_write->ops = op;
+			key = &batch_write->key;
+		}
+
+		// set the key value pointer to the address of its own value so that
+		// when the key is initialized, its value is stored in key->value
+		key->valuep = &key->value;
 
 		if (randomKeys) {
 			key_val = stage_gen_random_key(stage, tdata->random);
-			_gen_key(key_val, &batch_write->key, cdata);
 		}
-		else {
-			_gen_key(key_val, &batch_write->key, cdata);
-			++key_val;
-		}
-
-		// write the record as a series of bin-ops on the key
-		as_operations* op = as_operations_new(rec->bins.size);
-		op->ttl = rec->ttl;
-		op->gen = rec->gen;
-		for (uint32_t bin_idx = 0; bin_idx < rec->bins.size; bin_idx++) {
-			as_bin* bin = &rec->bins.entries[bin_idx];
-			as_operations_add_write(op, bin->name, bin->valuep);
-			as_val_reserve(bin->valuep);
-		}
-
-		batch_write->ops = op;
+		_gen_key(key_val, key, cdata);
+		++key_val;
 	}
 
 	return batch;
@@ -944,12 +968,43 @@ _gen_batch_writes(const cdata_t* cdata, tdata_t* tdata,
 }
 
 /*
- * generates a record with all nil bins (used to remove records)
+ * whether a stage's deletes remove whole records. A DB stage with --write-bins
+ * deletes only those bins, by writing them as nil. Every other delete, of RUD
+ * or of DB on all bins, is a record delete, which the server counts as a
+ * delete (client_delete_success, batch_sub_delete_success), not a write, and
+ * which needs no read of the record.
+ */
+LOCAL_HELPER bool
+_deletes_records(const stage_t* stage)
+{
+	return stage->workload.type != WORKLOAD_TYPE_D ||
+		stage->workload.write_all_pct == 100;
+}
+
+/*
+ * the record a delete writes: NULL for a record delete, else the thread's
+ * record of the stage's --write-bins set to nil
  */
 LOCAL_HELPER as_record*
-_gen_nil_record(tdata_t* tdata)
+_gen_nil_record(tdata_t* tdata, const stage_t* stage)
 {
-	return &tdata->fixed_delete_record;
+	return _deletes_records(stage) ? NULL : &tdata->fixed_delete_record;
+}
+
+/*
+ * destroys a batch of records, with the operations of its writes
+ */
+LOCAL_HELPER void
+_destroy_batch_records(as_batch_records* records)
+{
+	for (uint32_t i = 0; i < records->list.size; i++) {
+		as_batch_base_record* r = as_vector_get(&records->list, i);
+
+		if (r->type == AS_BATCH_WRITE) {
+			as_operations_destroy(((as_batch_write_record*) r)->ops);
+		}
+	}
+	as_batch_records_destroy(records);
 }
 
 LOCAL_HELPER void
@@ -1049,11 +1104,7 @@ random_write(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord,
 		batch = _gen_batch_writes_random_keys(cdata, tdata, stage);
 		_batch_write_record_sync(tdata, cdata, coord, batch, false);
 
-		for (uint32_t i = 0; i < batch->list.size; i++) {
-			as_batch_write_record* r = as_vector_get(&batch->list, i);
-			as_operations_destroy(r->ops);
-		}
-		as_batch_records_destroy(batch);
+		_destroy_batch_records(batch);
 	}
 }
 
@@ -1085,7 +1136,7 @@ random_delete(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord,
 		_gen_key(key_val, &key, cdata);
 
 		// create a record
-		rec = _gen_nil_record(tdata);
+		rec = _gen_nil_record(tdata, stage);
 
 		// write this record to the database
 		_write_record_sync(tdata, cdata, coord, &key, rec, true);
@@ -1099,11 +1150,7 @@ random_delete(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord,
 		batch = _gen_batch_deletes_random_keys(cdata, tdata, stage);
 		_batch_write_record_sync(tdata, cdata, coord, batch, true);
 
-		for (uint32_t i = 0; i < batch->list.size; i++) {
-			as_batch_write_record* r = as_vector_get(&batch->list, i);
-			as_operations_destroy(r->ops);
-		}
-		as_batch_records_destroy(batch);
+		_destroy_batch_records(batch);
 	}
 }
 
@@ -1155,11 +1202,7 @@ linear_writes(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord,
 			_batch_write_record_sync(tdata, cdata, coord, batch, false);
 			key_val += stage->batch_write_size;
 
-			for (uint32_t i = 0; i < batch->list.size; i++) {
-				as_batch_write_record* r = as_vector_get(&batch->list, i);
-				as_operations_destroy(r->ops);
-			}
-			as_batch_records_destroy(batch);
+			_destroy_batch_records(batch);
 		}
 	}
 
@@ -1246,7 +1289,7 @@ linear_deletes(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord,
 		if (stage->batch_delete_size <= 1) {
 			// create a record with given key
 			_gen_key(key_val, &key, cdata);
-			rec = _gen_nil_record(tdata);
+			rec = _gen_nil_record(tdata, stage);
 
 			// delete this record from the database
 			_write_record_sync(tdata, cdata, coord, &key, rec, true);
@@ -1263,11 +1306,7 @@ linear_deletes(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord,
 			_batch_write_record_sync(tdata, cdata, coord, batch, true);
 			key_val += stage->batch_delete_size;
 
-			for (uint32_t i = 0; i < batch->list.size; i++) {
-				as_batch_write_record* r = as_vector_get(&batch->list, i);
-				as_operations_destroy(r->ops);
-			}
-			as_batch_records_destroy(batch);
+			_destroy_batch_records(batch);
 		}
 	}
 
@@ -1401,7 +1440,7 @@ random_delete_async(tdata_t* tdata, cdata_t* cdata, thr_coord_t* coord,
 		uint64_t key_val = stage_gen_random_key(stage, tdata->random);
 
 		_gen_key(key_val, &adata->key, cdata);
-		rec = _gen_nil_record(tdata);
+		rec = _gen_nil_record(tdata, stage);
 
 		// don't destroy delete records: the nil record is the thread's own,
 		// and every delete of the stage reuses it
@@ -1598,11 +1637,7 @@ _async_batch_write_listener(as_error* err, as_batch_records* records,
 	_async_listener(err, udata, event_loop, ASYNC_BATCH);
 
 	if (records != NULL) {
-		for (uint32_t i = 0; i < records->list.size; i++) {
-			as_batch_write_record* r = as_vector_get(&records->list, i);
-			as_operations_destroy(r->ops);
-		}
-		as_batch_records_destroy(records);
+		_destroy_batch_records(records);
 	}
 }
 
@@ -1984,7 +2019,7 @@ _async_issue(struct async_run_s* run, tdata_t* tdata,
 				_gen_key(key_val, &adata->key, cdata);
 				if (deletes) {
 					// don't destroy delete records
-					_write_record_async(&adata->key, _gen_nil_record(tdata),
+					_write_record_async(&adata->key, _gen_nil_record(tdata, stage),
 							adata, tdata, cdata);
 				}
 				else {
@@ -2438,32 +2473,20 @@ init_stage(const cdata_t* cdata, tdata_t* tdata, stage_t* stage)
 		}
 	}
 
-	if (workload_contains_deletes(&stage->workload)) {
-		if (stage->workload.type != WORKLOAD_TYPE_D ||
-				stage->workload.write_all_pct != 0) {
-			uint32_t n_bins = obj_spec_n_bins(&stage->obj_spec);
-			as_record_init(&tdata->fixed_delete_record, n_bins);
+	if (workload_contains_deletes(&stage->workload) &&
+			!_deletes_records(stage)) {
+		// a DB stage with --write-bins sets write_all_pct to 0 and write_bins
+		assert(stage->write_bins != NULL);
+		as_record_init(&tdata->fixed_delete_record, stage->n_write_bins);
 
-			for (uint32_t i = 0; i < n_bins; i++) {
-				as_record_set_nil(&tdata->fixed_delete_record,
-						stage->bin_names[i]);
-			}
+		FOR_EACH_WRITE_BIN(stage->write_bins, stage->n_write_bins,
+				&stage->obj_spec, iter, idx, __bin_spec) {
+
+			as_record_set_nil(&tdata->fixed_delete_record,
+					stage->bin_names[idx]);
 		}
-		if (stage->workload.type == WORKLOAD_TYPE_D &&
-				stage->workload.write_all_pct != 100) {
-			// write_bins must be set if write_all_pct != 100 in DB workload
-			assert(stage->write_bins != NULL);
-			as_record_init(&tdata->fixed_delete_record, stage->n_write_bins);
-
-			FOR_EACH_WRITE_BIN(stage->write_bins, stage->n_write_bins,
-					&stage->obj_spec, iter, idx, __bin_spec) {
-
-				as_record_set_nil(&tdata->fixed_delete_record,
-						stage->bin_names[idx]);
-			}
-			END_FOR_EACH_WRITE_BIN(stage->write_bins, stage->n_write_bins,
-					iter, idx);
-		}
+		END_FOR_EACH_WRITE_BIN(stage->write_bins, stage->n_write_bins,
+				iter, idx);
 	}
 }
 
@@ -2492,7 +2515,8 @@ terminate_stage(const cdata_t* cdata, tdata_t* tdata, stage_t* stage)
 		}
 	}
 
-	if (workload_contains_deletes(&stage->workload)) {
+	if (workload_contains_deletes(&stage->workload) &&
+			!_deletes_records(stage)) {
 		as_record_destroy(&tdata->fixed_delete_record);
 	}
 }

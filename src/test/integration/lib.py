@@ -322,6 +322,23 @@ def _cluster_state():
 	return sizes, remaining
 
 
+def namespace_stats(*names):
+	"""
+	The sum over the cluster's nodes of the given namespace statistics.
+	"""
+	totals = dict.fromkeys(names, 0)
+	for err, resp in CLIENT.info_all("namespace/" + NAMESPACE).values():
+		assert err is None, err
+		stats = _parse_info(resp)
+		for name in names:
+			totals[name] += int(stats[name])
+	return totals
+
+
+def stats_delta(before, after):
+	return {name: after[name] - before[name] for name in before}
+
+
 def _wait_for_cluster():
 	deadline = time.time() + CLUSTER_READY_TIMEOUT
 	state = None
