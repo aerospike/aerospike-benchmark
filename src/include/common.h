@@ -264,7 +264,8 @@ typedef struct sa_args_s {
  * returns true on success, false on failure. On success, *ptr must be freed
  * with password_free by the caller at some point. Every buffer of asbench's own
  * that the password passed through on the way is wiped before it is freed.
- * Copies held by the Secret Agent client, jansson and OpenSSL are not.
+ * Copies held by the Secret Agent client, jansson and OpenSSL are not
+ * (TOOLS-4799).
  */
 bool read_password(const sa_args_t* sa, const char* option, const char* value,
 		size_t max_len, bool first_line, char** ptr);
