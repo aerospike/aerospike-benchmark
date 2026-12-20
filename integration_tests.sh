@@ -23,9 +23,10 @@ if [ ! -d "${1}" ]; then
 		"${PYTHON3}" -m venv "${1}" || exit 1
 	fi
 	. "${1}"/bin/activate
-	pip install -r requirements.txt || exit 1
+	# by hash: see requirements.in
+	pip install --require-hashes -r requirements.txt || exit 1
 else
 	. "${1}"/bin/activate
 fi
 
-pytest -v src/test/integration
+pytest -v "${2:-src/test/integration}"

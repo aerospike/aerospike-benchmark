@@ -1,4 +1,7 @@
 
+
+import pytest
+
 import lib
 
 udf_module = """
@@ -28,6 +31,10 @@ function read_object(rec, obj)
 		rec["bin_2"] = write_value + 256
 	end
 	aerospike:update(rec)
+end
+
+function hello_world(rec)
+	return "Hello World!"
 end
 
 """
@@ -262,3 +269,24 @@ def test_const_fixed_map_async():
 			do_reset=False)
 	lib.check_for_range(0, 100, check_bin)
 
+
+# Guards TOOLS-4578: the client destroys an async UDF's return value after the
+# listener returns, so a listener that also destroys it corrupts the heap and
+# asbench aborts. The first case is the ticket's command.
+@pytest.mark.parametrize("mode", [
+	["--batch-write-size", "5", "--batch-read-size", "25", "--async"],
+	["--async"],
+	["--batch-write-size", "5", "--batch-read-size", "25"],
+], ids=["async_batch", "async", "sync_batch"])
+def test_udf_returning_a_value(mode):
+	lib.upload_udf("test_module.lua", udf_module)
+	lib.run_benchmark(["--workload", "I", "--start-key", "0", "--keys", "100"])
+	rc, out = lib.run_benchmark_output(["--duration", "3", "--workload",
+			"RUF,20,45", "-upn", "test_module", "-ufn", "hello_world",
+			"--start-key", "0", "--keys", "100", "-z", "2"] + mode,
+			do_reset=False)
+
+	assert(rc == 0), out
+	udfs = lib.udf_totals(out)
+	assert(udfs.hits > 0), out
+	assert(udfs.errors == 0), out

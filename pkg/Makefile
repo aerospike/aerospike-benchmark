@@ -50,7 +50,7 @@ PKG_ID = com.aerospike.asbench
 MAC_PKG = $(TARGET_DIR)/aerospike-asbench-$(RELEASE)-macos-$(ARCH).pkg
 # Support floor, asserted by check_min_os.sh and passed to the compiles as
 # MACOSX_DEPLOYMENT_TARGET. Unpinned, clang would stamp the runner's own SDK.
-MACOS_MIN_VERSION = 14.0
+MACOS_MIN_VERSION = 15.0
 
 
 .PHONY: all
@@ -68,6 +68,7 @@ deb: prep
 		--version $(PKG_VERSION) \
 		--iteration $(DEB_ITERATION) \
 		--maintainer $(MAINTAINER) \
+		--depends "libssl3 | libssl3t64" \
 		--description $(DESCRIPTION) \
 		--license $(LICENSE) \
 		--url $(URL) \
@@ -133,8 +134,8 @@ prep: check-version
 # Staging for macOS installer: install to /usr/local/aerospike/bin with symlink at /usr/local/bin.
 .PHONY: prep-mac
 prep-mac: check-version
-	@echo '$(ARCH)' | grep -qE '^(arm64|x86_64)$$' \
-		|| { echo "ERROR: architecture token is '$(ARCH)', not arm64 or x86_64 -- uname -m failed; refusing to build a misnamed pkg" >&2; exit 1; }
+	@echo '$(ARCH)' | grep -qE '^arm64$$' \
+		|| { echo "ERROR: architecture token is '$(ARCH)', not arm64 -- the macOS packages are for Apple silicon only, as the C client is, or uname -m failed; refusing to build the pkg" >&2; exit 1; }
 	install -d $(TARGET_DIR)
 	rm -rf $(MAC_ROOT)
 	install -d $(MAC_ROOT)/usr/local/aerospike/bin

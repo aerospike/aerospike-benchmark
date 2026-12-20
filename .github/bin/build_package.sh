@@ -23,6 +23,95 @@ function assert_dynamic_deps() {
 	return $fail
 }
 
+function assert_system_openssl() {
+	local lib fail=0
+	local needed
+	needed=$(readelf -d target/asbench | awk '/\(NEEDED\)/ { gsub(/[][]/, "", $NF); print $NF }')
+	for lib in libssl libcrypto; do
+		if ! grep -q "^$lib\.so" <<< "$needed"; then
+			echo "asbench does not link $lib dynamically; it must load the host's OpenSSL" >&2
+			fail=1
+		fi
+	done
+
+	# awk rather than grep: grep exits 1 when nothing matches, which pipefail
+	# turns into a silent stop on el8, where asbench links OpenSSL 1.1
+	local above_floor
+	above_floor=$(objdump -T target/asbench |
+		awk 'match($0, /OPENSSL_3\.[0-9]+/) { v = substr($0, RSTART, RLENGTH); split(v, p, "."); if (p[2] > 0) print v }' |
+		sort -u | tr '\n' ' ')
+	if [ -n "$above_floor" ]; then
+		echo "asbench needs OpenSSL symbols above 3.0 ($above_floor), but its packages accept any OpenSSL 3. Build against OpenSSL 3.0, or declare the minimum in pkg/Makefile and raise the floor here" >&2
+		fail=1
+	fi
+
+	if [ "$fail" -eq 0 ]; then
+		echo "assert_system_openssl: asbench loads the host's OpenSSL"
+	fi
+	return $fail
+}
+
+# Fails unless:
+# - asbench is position independent;
+# - it resolves and write-protects its relocations at startup (full RELRO);
+# - its stack can't be executed;
+# - asbench's own objects have stack protection and fortified libc calls;
+# - each library it links from source references stack protection.
+# Ubuntu's compiler adds most of these by default. EL's, Amazon Linux's and
+# Debian's don't, so the Makefile and install_deps.sh set them.
+#
+# A library passes when any of its members has stack protection. Inside
+# libaerospike.a, Lua and mod-lua don't have it (see the Makefile's hardening
+# comment), so this check doesn't cover them. Once CLIENT-6326 is fixed, check
+# each compilation unit instead.
+function assert_hardening() {
+	local bin="target/asbench"
+	local header segments dynamic own lib fail=0
+
+	header=$(readelf -hW "$bin")
+	segments=$(readelf -lW "$bin")
+	dynamic=$(readelf -dW "$bin")
+	# asbench's own objects: the libraries it links bring their own references
+	# to these symbols, whatever asbench's own flags are
+	own=$(nm -u target/obj/*.o)
+
+	# here-strings, not pipes: under pipefail, grep -q exiting on the first
+	# match can kill the writer with SIGPIPE and fail the check
+	if ! grep -qE 'Type: +DYN' <<<"$header"; then
+		echo "asbench isn't a position-independent executable" >&2
+		fail=1
+	fi
+	if ! grep -q GNU_RELRO <<<"$segments" || ! grep -qE 'BIND_NOW|Flags:.* NOW' <<<"$dynamic"; then
+		echo "asbench isn't linked with full RELRO" >&2
+		fail=1
+	fi
+	if ! grep -qE 'GNU_STACK +.* RW +' <<<"$segments"; then
+		echo "asbench's stack is executable" >&2
+		fail=1
+	fi
+	if ! grep -q __stack_chk_fail <<<"$own"; then
+		echo "asbench's own code has no stack protection" >&2
+		fail=1
+	fi
+	if ! grep -qE '__[a-z0-9_]+_chk\b' <<<"$own"; then
+		echo "asbench's own code has no fortified libc calls (_FORTIFY_SOURCE)" >&2
+		fail=1
+	fi
+
+	for lib in modules/c-client/target/*/lib/libaerospike.a \
+		modules/secret-agent-client/target/*/lib/libsecret-agent-client-c.a \
+		modules/jansson/build/lib/libjansson.a target/lib/libyaml.a \
+		target/lib/libcyaml.a "${LIBUV_STATIC_PATH}/libuv.a"; do
+		if ! grep -q __stack_chk_fail <<<"$(nm -u "$lib")"; then
+			echo "$lib has no stack protection" >&2
+			fail=1
+		fi
+	done
+	return $fail
+}
+
+LIBUV_STATIC_PATH=/usr/local/lib
+
 function build_packages() {
 	if [ "${ENV_DISTRO:-}" = "" ]; then
 		echo "ENV_DISTRO is not set" >&2
@@ -38,9 +127,11 @@ function build_packages() {
 	make clean
 	# Pass VERSION explicitly so the embedded TOOL_VERSION matches the package
 	# version, even when the git tag hasn't been pushed yet (tag-last pipeline).
-	make EVENT_LIB=libuv LIBUV_STATIC_PATH=/usr/local/lib VERSION="${VERSION}"
+	make EVENT_LIB=libuv LIBUV_STATIC_PATH="${LIBUV_STATIC_PATH}" VERSION="${VERSION}"
 
 	assert_dynamic_deps
+	assert_system_openssl
+	assert_hardening
 
 	# package
 	cd "$GIT_DIR"/pkg || exit 1

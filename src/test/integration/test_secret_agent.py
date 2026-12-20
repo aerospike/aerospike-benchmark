@@ -16,13 +16,11 @@ import pytest
 
 import lib
 from conftest import (AGENT_DIR, AGENT_MAGIC, CONNECT_FAILED, PIPED, PROMPTED,
-		SECRET, assert_no_secret, b64, closed_port, write)
+		SECRET, TLS_KEY_FAILED, assert_no_secret, b64, closed_port, write)
 
 ROOT = lib.absolute_path("../../..")
 ASBENCH = os.path.join(ROOT, "test_target", "asbench")
 UNREACHABLE = ["-z", "1", "-h", "127.0.0.1", "-p", "1"]
-TLS_KEY_FAILED = re.compile(r"ERROR (Failed to decrypt private key|"
-		r"Private key password is invalid|PEM_read_bio_PrivateKey failed)")
 DEPRECATED_CAFILE = \
 		"Argument --sa-cafile is deprecated. Use --sa-ca-file instead.\n"
 NO_USER_WARNING = "Warning: --password: ignored because no user is set\n"

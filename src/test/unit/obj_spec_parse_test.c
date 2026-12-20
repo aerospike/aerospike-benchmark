@@ -3,6 +3,7 @@
 #include <stdio.h>
 
 #include <aerospike/as_msgpack.h>
+#include <aerospike/as_orderedmap.h>
 #include <cyaml/cyaml.h>
 
 #include <citrusleaf/cf_clock.h>
@@ -67,6 +68,42 @@ START_TEST(test_free_after_move)
 	_dbg_obj_spec_assert_valid(&p, &rec, NULL, 0, "test");
 	as_record_destroy(&rec);
 	obj_spec_free(&p);
+}
+END_TEST
+
+/*
+ * a generated map is merged where it's built, so that serializing it, which
+ * the event loops of an async stage do concurrently with the stage's fixed
+ * records, never merges and frees its table. 2000 random keys leave entries
+ * in the hold table unless the map is merged.
+ */
+static void
+assert_map_merged(const as_val* val, uint32_t count)
+{
+	ck_assert_int_eq(as_val_type(val), AS_MAP);
+	const as_orderedmap* map = (const as_orderedmap*) as_map_fromval(val);
+	ck_assert_uint_eq(map->count, count);
+	ck_assert_uint_eq(map->hold_count, 0);
+}
+
+START_TEST(test_generated_maps_are_merged)
+{
+	struct obj_spec_s o;
+	as_record rec;
+
+	ck_assert_int_eq(obj_spec_parse(&o, "{2000*I4:I4}, [{2000*I4:I4}]"), 0);
+	as_record_init(&rec, obj_spec_n_bins(&o));
+	ck_assert_int_eq(obj_spec_populate_bins(&o, &rec, as_random_instance(),
+				"test", NULL, 0, 1.f), 0);
+
+	assert_map_merged((as_val*) rec.bins.entries[0].valuep, 2000);
+
+	const as_val* list = (as_val*) rec.bins.entries[1].valuep;
+	ck_assert_int_eq(as_val_type(list), AS_LIST);
+	assert_map_merged(as_list_get(as_list_fromval((as_val*) list), 0), 2000);
+
+	as_record_destroy(&rec);
+	obj_spec_free(&o);
 }
 END_TEST
 
@@ -425,6 +462,9 @@ DEFINE_TCASE(test_empty_list, "[]");
 DEFINE_FAILING_TCASE(test_unterminated_list, "[S10,I3", "unterminated list");
 DEFINE_FAILING_TCASE(test_unterminated_list_v2, "[S10,I3,", "unterminated list");
 DEFINE_FAILING_TCASE(test_unopened_list, "I3]", "unopened list");
+DEFINE_FAILING_TCASE(test_list_trailing_comma, "[I,]", "dangling ',' at end of list");
+DEFINE_FAILING_TCASE(test_list_trailing_comma_space, "[I, ]", "dangling ',' at end of list");
+DEFINE_FAILING_TCASE(test_list_in_map_trailing_comma, "{I:[I,]}", "dangling ',' at end of list");
 
 
 /*
@@ -468,6 +508,9 @@ DEFINE_FAILING_TCASE(test_unopened_map, "I3:S10}", "unopened map");
 DEFINE_FAILING_TCASE(test_unopened_map_v2, ":S10}", "unopened map");
 DEFINE_FAILING_TCASE(test_unopened_map_v3, "S10}", "unopened map");
 DEFINE_FAILING_TCASE(test_unopened_map_v4, "}", "unopened map");
+DEFINE_FAILING_TCASE(test_map_trailing_comma, "{I:I,}", "dangling ',' at end of map");
+DEFINE_FAILING_TCASE(test_map_trailing_comma_space, "{I:I, }", "dangling ',' at end of map");
+DEFINE_FAILING_TCASE(test_map_trailing_comma_list, "{I:[I],}", "dangling ',' at end of map");
 
 /*
  * maps with multiple entries test cases
@@ -490,6 +533,19 @@ DEFINE_TCASE(test_many_bins, "I1, I2, I3, I4, S1, S2, S3, S4, D, b, B1, B2, B3, 
 DEFINE_TCASE(test_repeated_bins, "I1, I1, D, D, S10, S10, B5, B5, b, b");
 DEFINE_FAILING_TCASE(test_no_commas, "I1D", "need commas separating tokens");
 DEFINE_FAILING_TCASE(test_spaces, "I1 D", "need commas separating tokens");
+DEFINE_FAILING_TCASE(test_trailing_comma, "I,", "dangling ',' after the last bin");
+DEFINE_FAILING_TCASE(test_trailing_comma_space, "I, ", "dangling ',' after the last bin");
+DEFINE_FAILING_TCASE(test_trailing_comma_named, "a=I,", "dangling ',' after the last bin");
+DEFINE_FAILING_TCASE(test_trailing_comma_after_list, "I, [I],", "dangling ',' after the last bin");
+// more than 8 bins outgrow the parser's stack buffer; guards a parse error
+// freeing that buffer twice
+DEFINE_FAILING_TCASE(test_many_bins_trailing_comma,
+		"I1, I2, I3, I4, S1, S2, S3, S4, D, b,", "dangling ',' after the last bin");
+DEFINE_FAILING_TCASE(test_many_bins_no_commas,
+		"I1, I2, I3, I4, S1, S2, S3, S4, D, b B1", "need commas separating tokens");
+// a complete list bin followed by garbage, whose error must free the list
+DEFINE_FAILING_TCASE(test_list_then_garbage, "[S5, I] x",
+		"need commas separating tokens");
 
 
 /*
@@ -506,6 +562,122 @@ DEFINE_FAILING_TCASE(test_nested_mix,
 DEFINE_FAILING_TCASE(test_map_key_list, "{[I3,I5]:I6}", "map key cannot be a list");
 DEFINE_FAILING_TCASE(test_map_key_map, "{{S20:I4}:I1}", "map key cannot be a map");
 DEFINE_FAILING_TCASE(test_map_to_undeclared_list, "{I4:I1,I2}", "map value must be single type");
+
+/*
+ * Nesting depth limit
+ */
+
+// an object spec of depth lists, or of depth maps with I4 keys, around an I4
+static char*
+_nested_spec(uint32_t depth, bool maps)
+{
+	const char* open = maps ? "{I4:" : "[";
+	size_t open_len = strlen(open);
+	char* str = cf_malloc(depth * (open_len + 1) + 3);
+	char* p = str;
+
+	for (uint32_t i = 0; i < depth; i++) {
+		memcpy(p, open, open_len);
+		p += open_len;
+	}
+
+	memcpy(p, "I4", 2);
+	p += 2;
+	memset(p, maps ? '}' : ']', depth);
+	p[depth] = '\0';
+	return str;
+}
+
+// depth levels alternating lists and maps with I4 keys, around an I4: lists
+// and maps count toward the same depth
+static char*
+_mixed_nested_spec(uint32_t depth)
+{
+	char* str = cf_malloc(depth * 5 + 3);
+	char* p = str;
+
+	for (uint32_t i = 0; i < depth; i++) {
+		const char* open = i % 2 == 0 ? "[" : "{I4:";
+		size_t len = strlen(open);
+
+		memcpy(p, open, len);
+		p += len;
+	}
+
+	memcpy(p, "I4", 2);
+	p += 2;
+
+	for (uint32_t i = depth; i > 0; i--) {
+		*p++ = (i - 1) % 2 == 0 ? ']' : '}';
+	}
+
+	*p = '\0';
+	return str;
+}
+
+// generating, printing and freeing a value recurse once per level
+START_TEST(test_nested_lists_max_depth)
+{
+	char* str = _nested_spec(OBJ_SPEC_MAX_DEPTH, false);
+	_test_str_cmp(str, str, strlen(str) + 1, NULL, 0);
+	_test_valid(str, str, NULL, 0);
+	cf_free(str);
+}
+END_TEST
+
+START_TEST(test_nested_maps_max_depth)
+{
+	char* str = _nested_spec(OBJ_SPEC_MAX_DEPTH, true);
+	_test_str_cmp(str, str, strlen(str) + 1, NULL, 0);
+	_test_valid(str, str, NULL, 0);
+	cf_free(str);
+}
+END_TEST
+
+START_TEST(test_nested_lists_too_deep)
+{
+	struct obj_spec_s o;
+	char* str = _nested_spec(OBJ_SPEC_MAX_DEPTH + 1, false);
+	ck_assert_int_ne(obj_spec_parse(&o, str), 0);
+	cf_free(str);
+}
+END_TEST
+
+START_TEST(test_nested_maps_too_deep)
+{
+	struct obj_spec_s o;
+	char* str = _nested_spec(OBJ_SPEC_MAX_DEPTH + 1, true);
+	ck_assert_int_ne(obj_spec_parse(&o, str), 0);
+	cf_free(str);
+}
+END_TEST
+
+START_TEST(test_nested_mixed_max_depth)
+{
+	char* str = _mixed_nested_spec(OBJ_SPEC_MAX_DEPTH);
+	_test_valid(str, str, NULL, 0);
+	cf_free(str);
+}
+END_TEST
+
+START_TEST(test_nested_mixed_too_deep)
+{
+	struct obj_spec_s o;
+	char* str = _mixed_nested_spec(OBJ_SPEC_MAX_DEPTH + 1);
+	ck_assert_int_ne(obj_spec_parse(&o, str), 0);
+	cf_free(str);
+}
+END_TEST
+
+// parsing stops at the first level past the limit, however deep the spec goes
+START_TEST(test_nested_far_too_deep)
+{
+	struct obj_spec_s o;
+	char* str = _nested_spec(1000000, false);
+	ck_assert_int_ne(obj_spec_parse(&o, str), 0);
+	cf_free(str);
+}
+END_TEST
 
 
 /*
@@ -960,6 +1132,7 @@ obj_spec_suite(void)
 	tcase_add_test(tc_memory, test_double_free);
 	tcase_add_test(tc_memory, test_free_after_failed_init);
 	tcase_add_test(tc_memory, test_free_after_move);
+	tcase_add_test(tc_memory, test_generated_maps_are_merged);
 	tcase_add_test(tc_memory, test_shallow_copy);
 	tcase_add_test(tc_memory, test_free_after_shallow_copy);
 	tcase_add_test(tc_memory, test_not_enough_bins);
@@ -1102,6 +1275,9 @@ obj_spec_suite(void)
 	tcase_add_ftest(tc_list, test_unterminated_list);
 	tcase_add_ftest(tc_list, test_unterminated_list_v2);
 	tcase_add_ftest(tc_list, test_unopened_list);
+	tcase_add_ftest(tc_list, test_list_trailing_comma);
+	tcase_add_ftest(tc_list, test_list_trailing_comma_space);
+	tcase_add_ftest(tc_list, test_list_in_map_trailing_comma);
 	suite_add_tcase(s, tc_list);
 
 	tc_map = tcase_create("Map");
@@ -1143,6 +1319,9 @@ obj_spec_suite(void)
 	tcase_add_ftest(tc_map, test_unopened_map_v2);
 	tcase_add_ftest(tc_map, test_unopened_map_v3);
 	tcase_add_ftest(tc_map, test_unopened_map_v4);
+	tcase_add_ftest(tc_map, test_map_trailing_comma);
+	tcase_add_ftest(tc_map, test_map_trailing_comma_space);
+	tcase_add_ftest(tc_map, test_map_trailing_comma_list);
 	suite_add_tcase(s, tc_map);
 
 	tc_multi_map_entries = tcase_create("Multiple Map Entries");
@@ -1163,6 +1342,13 @@ obj_spec_suite(void)
 	tcase_add_ptest(tc_multi_bins, test_repeated_bins);
 	tcase_add_ftest(tc_multi_bins, test_no_commas);
 	tcase_add_ftest(tc_multi_bins, test_spaces);
+	tcase_add_ftest(tc_multi_bins, test_trailing_comma);
+	tcase_add_ftest(tc_multi_bins, test_trailing_comma_space);
+	tcase_add_ftest(tc_multi_bins, test_trailing_comma_named);
+	tcase_add_ftest(tc_multi_bins, test_trailing_comma_after_list);
+	tcase_add_ftest(tc_multi_bins, test_many_bins_trailing_comma);
+	tcase_add_ftest(tc_multi_bins, test_many_bins_no_commas);
+	tcase_add_ftest(tc_multi_bins, test_list_then_garbage);
 	suite_add_tcase(s, tc_multi_bins);
 
 	tc_nested = tcase_create("Nested lists/maps");
@@ -1176,6 +1362,13 @@ obj_spec_suite(void)
 	tcase_add_ftest(tc_nested, test_map_key_list);
 	tcase_add_ftest(tc_nested, test_map_key_map);
 	tcase_add_ftest(tc_nested, test_map_to_undeclared_list);
+	tcase_add_test(tc_nested, test_nested_lists_max_depth);
+	tcase_add_test(tc_nested, test_nested_maps_max_depth);
+	tcase_add_test(tc_nested, test_nested_lists_too_deep);
+	tcase_add_test(tc_nested, test_nested_maps_too_deep);
+	tcase_add_test(tc_nested, test_nested_mixed_max_depth);
+	tcase_add_test(tc_nested, test_nested_mixed_too_deep);
+	tcase_add_test(tc_nested, test_nested_far_too_deep);
 	suite_add_tcase(s, tc_nested);
 
 	tc_const_colx = tcase_create("Constant collection data types");

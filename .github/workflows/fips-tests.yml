@@ -1,0 +1,44 @@
+name: FIPS Tests
+
+on:
+  # Release branches, such as release-2.4.0, take PRs as main does.
+  push:
+    branches: [ main, test-ready, "*-bugfix", "release-*" ]
+  pull_request:
+    branches: [ main, test-ready, "*-bugfix", "release-*" ]
+
+jobs:
+  fips:
+    # FIPS mode is supported on Intel/AMD64 and ARM64 alike
+    name: FIPS e2e (${{ matrix.host }})
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [ ubuntu-24.04, ubuntu-24.04-arm ]
+    runs-on: ${{ matrix.host }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+    - name: Harden the runner (Audit all outbound calls)
+      uses: step-security/harden-runner@20cf305ff2072d973412fa9b1e3a4f227bda3c76 # v2.14.0
+      with:
+        egress-policy: audit
+
+    - name: Checkout asbench
+      uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      with:
+        submodules: recursive
+        # the job holds the feature key; leave no token in .git/config, which
+        # the package build container mounts
+        persist-credentials: false
+
+    - name: Set up Python 3.14
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: "3.14"
+
+    - name: asbench under a FIPS-mode OpenSSL
+      env:
+        FEATKEY: ${{ secrets.FEAT_KEY_B64 }}
+      run: make fips

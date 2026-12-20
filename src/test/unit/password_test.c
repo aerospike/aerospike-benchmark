@@ -712,6 +712,53 @@ START_TEST(trim)
 }
 END_TEST
 
+START_TEST(wipe)
+{
+	char buf[] = SECRET;
+	char zeros[sizeof(buf)] = { 0 };
+
+	password_wipe(buf, sizeof(buf));
+	ck_assert_mem_eq(buf, zeros, sizeof(buf));
+
+	password_free(NULL);
+	password_free(strdup(SECRET));
+}
+END_TEST
+
+// SECRET and a newline
+#define SECRET_B64 "czNjcjN0LXB3Cg=="
+
+// the rest of the base64 text, past the decoded value, is as secret as it
+START_TEST(b64_rest_wiped)
+{
+	char* pw = NULL;
+
+	ck_assert(resolve("--password", "b64:" SECRET_B64, &pw));
+	ck_assert_str_eq(pw, SECRET);
+	for (size_t i = strlen(SECRET); i <= strlen(SECRET_B64); i++) {
+		ck_assert_int_eq(pw[i], 0);
+	}
+	cf_free(pw);
+}
+END_TEST
+
+// the line ending and the rest of the read buffer, max_len + 4 bytes
+START_TEST(file_rest_wiped)
+{
+	char* pw = NULL;
+	char value[128];
+
+	write_tmp_file("pw\r\n", 4);
+	snprintf(value, sizeof(value), "file:%s", tmp_path);
+	ck_assert(resolve_max("--password", value, 63, &pw));
+	ck_assert_str_eq(pw, "pw");
+	for (size_t i = 2; i < 63 + 4; i++) {
+		ck_assert_int_eq(pw[i], 0);
+	}
+	cf_free(pw);
+}
+END_TEST
+
 START_TEST(file_only_line_ending)
 {
 	write_tmp_file("\r\n", 2);
@@ -876,9 +923,64 @@ static void
 free_parsed(args_t* args)
 {
 	cf_free(args->tls.keyfile);
-	cf_free(args->tls.keyfile_pw);
 	_free_args(args);
 }
+
+static void
+assert_name_parse(const char* flag, char c, size_t len, bool ok)
+{
+	args_t args;
+	char* name = repeat(c, len);
+	char* argv[] = { "asbench", (char*) flag, name };
+
+	if (ok) {
+		ck_assert_int_eq(parse(&args, 3, argv), 0);
+	}
+	else {
+		char expected[64];
+
+		ck_assert_int_ne(parse_capture(&args, 3, argv), 0);
+		// the limits are int constants, as the messages print them
+		snprintf(expected, sizeof(expected), "%s: longer than %d bytes\n",
+				c == 'n' ? "Invalid namespace" : "Invalid set name",
+				(c == 'n' ? AS_NAMESPACE_MAX_SIZE : AS_SET_MAX_SIZE) - 1);
+		ck_assert_str_eq(err_buf, expected);
+	}
+
+	free_parsed(&args);
+	free(name);
+}
+
+START_TEST(cli_namespace_max_len)
+{
+	assert_name_parse("-n", 'n', AS_NAMESPACE_MAX_SIZE - 1, true);
+}
+END_TEST
+
+START_TEST(cli_namespace_too_long_fails)
+{
+	assert_name_parse("-n", 'n', AS_NAMESPACE_MAX_SIZE, false);
+}
+END_TEST
+
+// a name far past the limit gets the same refusal as a name one byte over
+START_TEST(cli_namespace_far_too_long_fails)
+{
+	assert_name_parse("-n", 'n', 400, false);
+}
+END_TEST
+
+START_TEST(cli_set_max_len)
+{
+	assert_name_parse("-s", 's', AS_SET_MAX_SIZE - 1, true);
+}
+END_TEST
+
+START_TEST(cli_set_too_long_fails)
+{
+	assert_name_parse("-s", 's', AS_SET_MAX_SIZE, false);
+}
+END_TEST
 
 START_TEST(cli_password_env_space_separated)
 {
@@ -1137,14 +1239,102 @@ START_TEST(cli_piped_password_padded_is_literal)
 }
 END_TEST
 
-START_TEST(cli_piped_password_eof_is_empty)
+// the client would connect without logging in rather than send an empty
+// password
+START_TEST(cli_piped_password_eof_is_empty_fails)
 {
 	args_t args;
 	char* argv[] = { "asbench", "-U", "admin", "-P" };
-	ck_assert_int_eq(parse_piped(&args, 4, argv, ""), 0);
+	ck_assert_int_ne(parse_piped(&args, 4, argv, ""), 0);
 	ck_assert_str_eq(args.password, "");
+	ck_assert_str_eq(err_buf, "--password: password is empty\n");
+	free_parsed(&args);
+}
+END_TEST
+
+START_TEST(cli_empty_password_allowed_with_gen_bench)
+{
+	args_t args;
+	char* argv[] = { "asbench", "--gen-bench", "1", "-U", "admin", "-P" };
+	ck_assert_int_eq(parse_piped(&args, 6, argv, ""), 0);
 	ck_assert_str_eq(err_buf, "");
 	free_parsed(&args);
+}
+END_TEST
+
+// a PKI login sends no password, so neither check applies to it
+START_TEST(cli_empty_password_allowed_with_pki)
+{
+	args_t args;
+	char* argv[] = { "asbench", "--auth", "PKI", "-U", "admin", "-P" };
+	ck_assert_int_eq(parse_piped(&args, 6, argv, ""), 0);
+	ck_assert_str_eq(err_buf, "");
+	free_parsed(&args);
+}
+END_TEST
+
+START_TEST(cli_long_user_allowed_with_pki)
+{
+	args_t args;
+	char* user = repeat('u', AS_USER_SIZE);
+	char* argv[] = { "asbench", "--auth", "PKI", "-U", user, "-P", SECRET };
+	ck_assert_int_eq(parse_capture(&args, 7, argv), 0);
+	ck_assert_str_eq(err_buf, "");
+	free_parsed(&args);
+	free(user);
+}
+END_TEST
+
+START_TEST(cli_long_user_allowed_with_gen_bench)
+{
+	args_t args;
+	char* user = repeat('u', AS_USER_SIZE);
+	char* argv[] = { "asbench", "--gen-bench", "1", "-U", user, "-P", SECRET };
+	ck_assert_int_eq(parse_capture(&args, 7, argv), 0);
+	ck_assert_str_eq(err_buf, "");
+	free_parsed(&args);
+	free(user);
+}
+END_TEST
+
+// an empty user name would connect without logging in, so it's refused before
+// any password is read
+START_TEST(cli_empty_user_fails)
+{
+	args_t args;
+	char* argv[] = { "asbench", "-U", "", "-P" };
+	ck_assert_int_ne(parse_piped(&args, 4, argv, SECRET "\n"), 0);
+	ck_assert_str_eq(err_buf, "--user: user name is empty\n");
+	ck_assert_str_eq(args.password, "");
+	free_parsed(&args);
+}
+END_TEST
+
+START_TEST(cli_user_max_len)
+{
+	args_t args;
+	char* user = repeat('u', AS_USER_SIZE - 1);
+	char* argv[] = { "asbench", "-U", user, "-P", SECRET };
+	ck_assert_int_eq(parse_capture(&args, 5, argv), 0);
+	ck_assert_str_eq(err_buf, "");
+	free_parsed(&args);
+	free(user);
+}
+END_TEST
+
+START_TEST(cli_user_too_long_fails)
+{
+	args_t args;
+	char* user = repeat('u', AS_USER_SIZE);
+	char* argv[] = { "asbench", "-U", user, "-P", SECRET };
+	char expected[64];
+
+	snprintf(expected, sizeof(expected),
+			"--user: user name is longer than %d bytes\n", AS_USER_SIZE - 1);
+	ck_assert_int_ne(parse_capture(&args, 5, argv), 0);
+	ck_assert_str_eq(err_buf, expected);
+	free_parsed(&args);
+	free(user);
 }
 END_TEST
 
@@ -1570,8 +1760,9 @@ START_TEST(cli_piped_empty_password_read_once)
 {
 	args_t args;
 	char* argv[] = { "asbench", "-U", "admin", "-P" };
-	ck_assert_int_eq(parse_piped(&args, 4, argv, "\nsecond\n"), 0);
+	ck_assert_int_ne(parse_piped(&args, 4, argv, "\nsecond\n"), 0);
 	ck_assert_str_eq(args.password, "");
+	ck_assert_str_eq(err_buf, "--password: password is empty\n");
 	ck_assert_str_eq(rest_buf, "second\n");
 	free_parsed(&args);
 }
@@ -1645,6 +1836,8 @@ password_suite(void)
 	tc_resolve = tcase_create("Resolve");
 	tcase_add_checked_fixture(tc_resolve, setup, teardown);
 	tcase_add_test(tc_resolve, literal);
+	tcase_add_test(tc_resolve, b64_rest_wiped);
+	tcase_add_test(tc_resolve, file_rest_wiped);
 	tcase_add_test(tc_resolve, literal_unknown_prefix);
 	tcase_add_test(tc_resolve, literal_prefix_case_sensitive);
 	tcase_add_test(tc_resolve, literal_empty);
@@ -1703,10 +1896,16 @@ password_suite(void)
 	tcase_add_test(tc_resolve, max_len_keyfile_env);
 	tcase_add_test(tc_resolve, has_source);
 	tcase_add_test(tc_resolve, trim);
+	tcase_add_test(tc_resolve, wipe);
 	suite_add_tcase(s, tc_resolve);
 
 	tc_cli = tcase_create("Command line");
 	tcase_add_checked_fixture(tc_cli, setup, teardown);
+	tcase_add_test(tc_cli, cli_namespace_max_len);
+	tcase_add_test(tc_cli, cli_namespace_too_long_fails);
+	tcase_add_test(tc_cli, cli_namespace_far_too_long_fails);
+	tcase_add_test(tc_cli, cli_set_max_len);
+	tcase_add_test(tc_cli, cli_set_too_long_fails);
 	tcase_add_test(tc_cli, cli_password_env_space_separated);
 	tcase_add_test(tc_cli, cli_password_b64_attached);
 	tcase_add_test(tc_cli, cli_password_long_form);
@@ -1728,7 +1927,14 @@ password_suite(void)
 	tcase_add_test(tc_cli, cli_password_literal_not_trimmed);
 	tcase_add_test(tc_cli, cli_piped_password_trimmed);
 	tcase_add_test(tc_cli, cli_piped_password_padded_is_literal);
-	tcase_add_test(tc_cli, cli_piped_password_eof_is_empty);
+	tcase_add_test(tc_cli, cli_piped_password_eof_is_empty_fails);
+	tcase_add_test(tc_cli, cli_empty_password_allowed_with_gen_bench);
+	tcase_add_test(tc_cli, cli_empty_password_allowed_with_pki);
+	tcase_add_test(tc_cli, cli_long_user_allowed_with_pki);
+	tcase_add_test(tc_cli, cli_long_user_allowed_with_gen_bench);
+	tcase_add_test(tc_cli, cli_empty_user_fails);
+	tcase_add_test(tc_cli, cli_user_max_len);
+	tcase_add_test(tc_cli, cli_user_too_long_fails);
 	tcase_add_test(tc_cli, cli_piped_password_cut_off_padded_fails);
 	tcase_add_test(tc_cli, cli_password_no_user_warns);
 	tcase_add_test(tc_cli, cli_password_no_user_literal_no_warning);

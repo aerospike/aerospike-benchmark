@@ -55,6 +55,9 @@ static const char* short_options = "vVh:p:U:P::n:s:b:K:k:o:Re:t:w:z:g:T:dLSC:N:B
 #define SA_DEFAULT_PORT "3005"
 #define SA_DEFAULT_TIMEOUT_MS 1000
 
+// The C client takes a max_error_rate/error_rate_window ratio from 1 to this.
+#define MAX_ERROR_RATIO 100
+
 // The C client's version string
 extern char *aerospike_client_version;
 
@@ -285,6 +288,7 @@ LOCAL_HELPER void print_version();
 LOCAL_HELPER void print_usage(const char* program);
 LOCAL_HELPER void print_args(args_t* args);
 LOCAL_HELPER int validate_args(args_t* args);
+LOCAL_HELPER bool resolve_tls_keyfile_password(args_t* args);
 LOCAL_HELPER stage_def_t* get_or_init_stage(args_t* args);
 LOCAL_HELPER const char* camelcase_to_dash(const char* camel_str);
 LOCAL_HELPER bool prompt_password(args_t* args);
@@ -406,6 +410,8 @@ print_usage(const char* program)
 
 	printf("-U --user <user name> # Default: empty\n");
 	printf("   User name for Aerospike servers that require authentication.\n");
+	printf("   Unless the auth mode is PKI, it must be at most 63 bytes, and an\n");
+	printf("   empty user name or password is refused.\n");
 	printf("\n");
 
 	printf("-P[<password>] --password[=<password>]  # Default: empty\n");
@@ -439,26 +445,33 @@ print_usage(const char* program)
 	printf("   Enables \"services-alternate\" instead of \"services\" when connecting to the server\n");
 	printf("\n");
 
-	printf("   --max-error-rate <number> # Default: 0\n");
+	printf("   --max-error-rate <number> # Default: 100\n");
 	printf("   Maximum number of errors allowed per node per error_rate_window before\n");
-	printf("   backoff algorithm returns AEROSPIKE_MAX_ERROR_RATE for database\n");
-	printf("   commands to that node. If max_error_rate is zero, there is no\n");
-	printf("   error limit.\n");
-	printf("   The counted error types are any error that causes the connection to close\n");
-	printf("   (socket errors and client timeouts), server device overload and server\n");
-	printf("   timeouts.\n");
-	printf("   The application should backoff or reduce the transaction load until\n");
-	printf("   AEROSPIKE_MAX_ERROR_RATE stops being returned.\n");
+	printf("   the client's circuit breaker returns AEROSPIKE_MAX_ERROR_RATE for\n");
+	printf("   database commands to that node.\n");
+	printf("   It must be from 1 to 100 times error_rate_window, so the circuit breaker\n");
+	printf("   allows from 1 to 100 errors per tend iteration. It can't be turned off.\n");
+	printf("   The counted error types are failed connects, any error that causes the\n");
+	printf("   connection to close (socket errors, and client timeouts after which the\n");
+	printf("   client can't drain the connection within 3 seconds), server device\n");
+	printf("   overload, partition unavailable and server timeouts. With --async, server\n");
+	printf("   timeouts aren't counted, and a connect that fails may not be.\n");
+	printf("   asbench counts each command the circuit breaker refuses as an error.\n");
 	printf("\n");
 
 	printf("   --tender-interval <ms> # Default: 1000\n");
-	printf("   Polling interval in milliseconds for cluster tender\n");
+	printf("   Polling interval in milliseconds for cluster tender.\n");
+	printf("   A new peer node must connect and log in within one tend interval, and\n");
+	printf("   also within asbench's 10 s login timeout when a user is set, or within\n");
+	printf("   --connect-timeout when none is. Raise it for slow (LDAP) logins; for\n");
+	printf("   slow connects without a user, raise --connect-timeout too.\n");
 	printf("\n");
 
 	printf("   --error-rate-window <number> # Default: 1\n");
 	printf("   The number of cluster tend iterations that defines the window for max_error_rate.\n");
 	printf("   One tend iteration is defined as tender_interval plus the time to tend all nodes.\n");
 	printf("   At the end of the window, the error count is reset to zero and backoff state is removed on all nodes.\n");
+	printf("   It must be at least 1.\n");
 	printf("\n");
 
 	printf("   --max-socket-idle <seconds> # Default: 55\n");
@@ -480,11 +493,11 @@ print_usage(const char* program)
 	printf("\n");
 
 	printf("-n --namespace <ns>   # Default: test\n");
-	printf("   Aerospike namespace.\n");
+	printf("   Aerospike namespace, at most 31 bytes.\n");
 	printf("\n");
 
 	printf("-s --set <set name>   # Default: testset\n");
-	printf("   Aerospike set name.\n");
+	printf("   Aerospike set name, at most 63 bytes.\n");
 	printf("\n");
 
 	printf("-b --bin <bin name>   # Default: testbin\n");
@@ -584,6 +597,9 @@ print_usage(const char* program)
 	printf("         {5*S1:I1} - ex {\"a\":1, \"b\":2, \"d\":4, \"z\":26, \"e\":5}\n");
 	printf("         {2*S1:[3*I,1],1*I1:S1} - ex {\"a\": [1,2,3], \"b\": [6,7,8], 10: \"x\"}\n");
 	printf("\n");
+	printf("      Lists and maps nest at most 64 levels deep. A comma after the\n");
+	printf("      last bin, list element or map entry is refused.\n");
+	printf("\n");
 	printf("   Generators (realistic synthetic values, usable anywhere a scalar is):\n");
 	printf("      Person:   @first_name @last_name @full_name @username @email @phone\n");
 	printf("      Address:  @street @city @state @state_abbr @zip @country @country_code\n");
@@ -654,10 +670,13 @@ print_usage(const char* program)
 	printf("   -w I         : Linear 'insert' workload, initializing each key in the key range.\n");
 	printf("   -w RU,80     : Random read/update workload with 80%% reads and 20%% writes.\n");
 	printf("   -w RR,80     : Random read/replace workload with 80%% reads and 20%% writes.\n");
-	printf("   -w RUF,20,40 : Random read/update/udf workload with 20%% reads, 40%% writes, and 60%% UDF calls.\n");
+	printf("   -w RUF,20,40 : Random read/update/udf workload with 20%% reads, 40%% writes, and 40%% UDF calls.\n");
 	printf("                  Note: -ufn and -upn are required in this mode.\n");
-	printf("   -w DB        : Bin delete workload.\n");
-	printf("   -w RUD,20,40 : Random read/update/delete workload with 20%% reads, 40%% writes, and 60%% deletes.\n");
+	printf("   -w DB        : Linear delete workload, deleting each key in the key range with a\n");
+	printf("                  record delete. With --write-bins it deletes only those bins, by\n");
+	printf("                  writing them as nil.\n");
+	printf("   -w RUD,20,40 : Random read/update/delete workload with 20%% reads, 40%% writes, and 40%% deletes.\n");
+	printf("                  The deletes are record deletes.\n");
 	printf("   -w C,80,100,10   : Random CDT (list/map) workload with 80%% reads. Each write appends the\n");
 	printf("                      generated list (list_append_items) or puts the generated map\n");
 	printf("                      (map_put_items) into every list/map bin of the object spec, then\n");
@@ -709,7 +728,7 @@ print_usage(const char* program)
 	printf("   Batch deletes require Aerospike server 6.0 or newer.\n");
 	printf("   Enable batch delete mode with number of records to process in each batch delete call.\n");
 	printf("   batch delete mode uses batch operations for delete transactions.\n");
-	printf("   Batch delete mode is valid only for RUD and BD workloads. Batch delete mode is disabled by default.\n");
+	printf("   Batch delete mode is valid only for RUD and DB workloads. Batch delete mode is disabled by default.\n");
 	printf("   batch-delete-size takes precedence over batch-size.\n");
 	printf("\n");
 
@@ -743,6 +762,9 @@ print_usage(const char* program)
 
 	printf("-T --timeout <ms>    # Default: 1000\n");
 	printf("   Read/Write total timeout in milliseconds.\n");
+	printf("   With every socket and total timeout 0, a sync connect to a node\n");
+	printf("   without TLS gives up after 2 seconds, and that failure counts toward\n");
+	printf("   --max-error-rate.\n");
 	printf("\n");
 
 	printf("   --read-timeout <ms> # Default: 1000\n");
@@ -908,6 +930,10 @@ print_usage(const char* program)
 
 	printf("   --tls-name <name>    # Default: none\n");
 	printf("   Set the default TLS name to use when connecting to the seed nodes.\n");
+	printf("   The name must match a certificate SAN dNSName or iPAddress (RFC 9525;\n");
+	printf("   a wildcard only as a whole left-most \"*.\" label, matching one label).\n");
+	printf("   A CN, an IP address as text, or another wildcard shape still connects\n");
+	printf("   but logs a deprecation warning, and fails in a future major client.\n");
 	printf("\n");
 
 	printf("   --tls-cafile <path>\n");
@@ -919,11 +945,26 @@ print_usage(const char* program)
 	printf("\n");
 
 	printf("   --tls-protocols <protocols>\n");
-	printf("   Set the TLS protocol selection criteria.\n");
+	printf("   Set the TLS protocol versions to allow. Start with one version,\n");
+	printf("   such as TLSv1.3, or all. Add or remove more versions after it with\n");
+	printf("   a + or - prefix, separated by commas or spaces, for example\n");
+	printf("   TLSv1.2,+TLSv1.3.\n");
+	printf("   A list allows TLS 1.3 only if it names TLSv1.3 or uses all, so\n");
+	printf("   TLSv1.2 alone pins TLS 1.2. TLS 1.3 from all is dropped, with a\n");
+	printf("   warning, when a version between it and an older one is removed,\n");
+	printf("   as in all,-TLSv1.2.\n");
+	printf("   Default: TLSv1.2 and TLSv1.3. TLSv1 and TLSv1.1 are deprecated, and\n");
+	printf("   adding either by name logs a warning.\n");
 	printf("\n");
 
 	printf("   --tls-cipher-suite <suite>\n");
-	printf("   Set the TLS cipher selection criteria.\n");
+	printf("   Set the TLS ciphers to allow, as cipher names separated by colons.\n");
+	printf("   TLS 1.2 names and TLS 1.3 suite names, such as\n");
+	printf("   TLS_AES_256_GCM_SHA384, can be mixed. If TLS 1.2 is allowed, as by\n");
+	printf("   default, the list must name at least one TLS 1.2 cipher. A list with\n");
+	printf("   no TLS 1.3 name leaves TLS 1.3 on its default suites, and logs a\n");
+	printf("   warning while TLS 1.3 is allowed. To avoid it, add a TLS_ suite, or\n");
+	printf("   pass --tls-protocols TLSv1.2.\n");
 	printf("\n");
 
 	printf("   --tls-crl-check\n");
@@ -1190,9 +1231,19 @@ print_args(args_t* args)
 LOCAL_HELPER int
 validate_args(args_t* args)
 {
-	if (args->max_error_rate < 0) {
-		printf("Invalid max error rate: %d  Valid values: [>= 0]\n",
-				args->max_error_rate);
+	// The C client resets a max_error_rate/error_rate_window ratio outside
+	// 1..100 to 100/1 with a warning, so asbench would run with a circuit
+	// breaker other than the one it printed. error_rate_window is at least 1.
+	long long lowest_rate = args->error_rate_window;
+	long long highest_rate = (long long) args->error_rate_window *
+		MAX_ERROR_RATIO;
+
+	if (args->max_error_rate < lowest_rate ||
+			args->max_error_rate > highest_rate) {
+		fprintf(stderr, "--max-error-rate: %d is not between %lld and %lld "
+				"(1 to %d times --error-rate-window %d)\n",
+				args->max_error_rate, lowest_rate, highest_rate,
+				MAX_ERROR_RATIO, args->error_rate_window);
 		return 1;
 	}
 
@@ -1202,15 +1253,21 @@ validate_args(args_t* args)
 		return 1;
 	}
 
-	if (args->error_rate_window < 0) {
-		printf("Invalid error rate window: %d  Valid values: [>= 0]\n",
-				args->error_rate_window);
-		return 1;
-	}
-
 	if (args->max_socket_idle < 0) {
 		printf("Invalid max socket idle: %d  Valid values: [>= 0]\n",
 				args->max_socket_idle);
+		return 1;
+	}
+
+	if (strlen(args->namespace) >= AS_NAMESPACE_MAX_SIZE) {
+		fprintf(stderr, "Invalid namespace: longer than %d bytes\n",
+				AS_NAMESPACE_MAX_SIZE - 1);
+		return 1;
+	}
+
+	if (strlen(args->set) >= AS_SET_MAX_SIZE) {
+		fprintf(stderr, "Invalid set name: longer than %d bytes\n",
+				AS_SET_MAX_SIZE - 1);
 		return 1;
 	}
 
@@ -1406,21 +1463,20 @@ prompt_password(args_t* args)
 		pw = read_piped_password("--password", line, AS_PASSWORD_SIZE - 1);
 	}
 
-	if (pw == NULL) {
-		return false;
+	bool ok = pw != NULL &&
+		(args->user == NULL || args->auth_mode == AS_AUTH_PKI ||
+		 password_len_ok("--password", pw, AS_PASSWORD_SIZE - 1));
+
+	if (ok) {
+		as_strncpy(args->password, pw, AS_PASSWORD_SIZE);
 	}
 
-	if (args->user != NULL && args->auth_mode != AS_AUTH_PKI &&
-			!password_len_ok("--password", pw, AS_PASSWORD_SIZE - 1)) {
-		return false;
-	}
-
-	as_strncpy(args->password, pw, AS_PASSWORD_SIZE);
-	return true;
+	password_wipe(line, sizeof(line));
+	return ok;
 }
 
 static bool
-sa_parse_number(const char* str, long max, long* val)
+parse_number(const char* str, long max, long* val)
 {
 	if (str[0] < '0' || str[0] > '9') {
 		return false;
@@ -1443,7 +1499,7 @@ sa_parse_timeout(const char* str, int* timeout_ms)
 {
 	long val;
 
-	if (!sa_parse_number(str, INT_MAX, &val) || val == 0) {
+	if (!parse_number(str, INT_MAX, &val) || val == 0) {
 		return false;
 	}
 
@@ -1456,7 +1512,7 @@ sa_parse_port(const char* str, char** port)
 {
 	long val;
 
-	if (!sa_parse_number(str, 65535, &val) || val == 0) {
+	if (!parse_number(str, 65535, &val) || val == 0) {
 		return false;
 	}
 
@@ -1575,6 +1631,65 @@ sa_apply(sa_args_t* sa, const char* address, const char* port)
 	return NULL;
 }
 
+/*
+ * Resolves --tls-keyfile-password, typed, piped or from its value, and puts
+ * the result in args->tls.keyfile_pw. Returns false, with the reason printed,
+ * if it can't.
+ */
+LOCAL_HELPER bool
+resolve_tls_keyfile_password(args_t* args)
+{
+	char line[TLS_KEYFILE_PASSWORD_MAX_LEN + 4];
+	char* value = args->tls.keyfile_pw;
+	bool prompted = value[0] == '\0';
+	char* pw = NULL;
+	bool ok;
+
+	if (!prompted) {
+		value = password_trim(value);
+	}
+	else if (isatty(STDIN_FILENO)) {
+		value = read_typed_password("--tls-keyfile-password",
+				"Enter TLS-Keyfile Password: ", line,
+				TLS_KEYFILE_PASSWORD_MAX_LEN, true);
+	}
+	else {
+		value = read_piped_password("--tls-keyfile-password", line,
+				TLS_KEYFILE_PASSWORD_MAX_LEN);
+	}
+
+	if (value == NULL) {
+		ok = false;
+	}
+	else if (value[0] == '\0') {
+		pw = strdup("");
+		ok = true;
+	}
+	// A typed value is literal, and without --tls-enable the key is never
+	// used, so the agent is not asked for its password.
+	else if ((prompted || !args->tls.enable) &&
+			strncmp(value, "secrets:", 8) == 0) {
+		ok = password_len_ok("--tls-keyfile-password", value,
+				TLS_KEYFILE_PASSWORD_MAX_LEN);
+
+		if (ok) {
+			pw = strdup(value);
+		}
+	}
+	else {
+		ok = read_password(&args->sa, "--tls-keyfile-password", value,
+				TLS_KEYFILE_PASSWORD_MAX_LEN, true, &pw);
+	}
+
+	password_wipe(line, sizeof(line));
+
+	if (ok) {
+		password_free(args->tls.keyfile_pw);
+		args->tls.keyfile_pw = pw;
+	}
+	return ok;
+}
+
 LOCAL_HELPER int
 set_args(int argc, char * const* argv, args_t* args)
 {
@@ -1644,17 +1759,32 @@ set_args(int argc, char * const* argv, args_t* args)
 				args->use_services_alternate = true;
 				break;
 
-			case BENCH_OPT_MAX_ERROR_RATE:
-				args->max_error_rate = atoi(optarg);
+			case BENCH_OPT_MAX_ERROR_RATE: {
+				long val;
+				// 0 is parsed so that validate_args() can say why it's refused.
+				if (!parse_number(optarg, INT_MAX, &val)) {
+					fprintf(stderr, "--max-error-rate: invalid value \"%s\", "
+							"expected an integer from 1 to %d\n", optarg, INT_MAX);
+					return 1;
+				}
+				args->max_error_rate = (int) val;
 				break;
+			}
 
 			case BENCH_OPT_TENDER_INTERVAL:
 				args->tender_interval = atoi(optarg);
 				break;
 
-			case BENCH_OPT_ERROR_RATE_WINDOW:
-				args->error_rate_window = atoi(optarg);
+			case BENCH_OPT_ERROR_RATE_WINDOW: {
+				long val;
+				if (!parse_number(optarg, INT_MAX, &val) || val == 0) {
+					fprintf(stderr, "--error-rate-window: invalid value \"%s\", "
+							"expected an integer from 1 to %d\n", optarg, INT_MAX);
+					return 1;
+				}
+				args->error_rate_window = (int) val;
 				break;
+			}
 
 			case BENCH_OPT_MAX_SOCKET_IDLE:
 				args->max_socket_idle = atoi(optarg);
@@ -2186,7 +2316,7 @@ set_args(int argc, char * const* argv, args_t* args)
 				break;
 
 			case TLS_OPT_KEY_FILE_PASSWORD:
-				cf_free(args->tls.keyfile_pw);
+				password_free(args->tls.keyfile_pw);
 				if (optarg == NULL) {
 					if (optind < argc &&
 							argv[optind] != NULL &&
@@ -2284,6 +2414,30 @@ set_args(int argc, char * const* argv, args_t* args)
 		args->sa.cafile_opt = ca_option;
 	}
 
+	// refuse bad arguments before a password is prompted for or fetched
+	int ret = validate_args(args);
+
+	if (ret != 0) {
+		return ret;
+	}
+
+	// From C client 7.6.0, an empty user name, one that doesn't fit, or an
+	// empty password leaves the client without a user, and it connects
+	// without logging in.
+	bool login = args->user != NULL && args->auth_mode != AS_AUTH_PKI &&
+		args->gen_bench_iters == 0;
+
+	if (login && args->user[0] == '\0') {
+		fprintf(stderr, "--user: user name is empty\n");
+		return 1;
+	}
+
+	if (login && strlen(args->user) >= AS_USER_SIZE) {
+		fprintf(stderr, "--user: user name is longer than %d bytes\n",
+				AS_USER_SIZE - 1);
+		return 1;
+	}
+
 	if (password_arg != NULL && password_arg[0] != '\0') {
 		if (args->auth_mode == AS_AUTH_PKI) {
 			as_strncpy(args->password, password_arg, AS_PASSWORD_SIZE);
@@ -2297,7 +2451,7 @@ set_args(int argc, char * const* argv, args_t* args)
 			}
 
 			as_strncpy(args->password, pw, AS_PASSWORD_SIZE);
-			cf_free(pw);
+			password_free(pw);
 		}
 		else if (args->gen_bench_iters == 0 &&
 				password_has_source(password_arg)) {
@@ -2310,53 +2464,17 @@ set_args(int argc, char * const* argv, args_t* args)
 		return 1;
 	}
 
-	if (args->tls.keyfile && args->tls.keyfile_pw) {
-		char line[TLS_KEYFILE_PASSWORD_MAX_LEN + 4];
-		char* value = args->tls.keyfile_pw;
-		bool prompted = value[0] == '\0';
-		char* pw;
-
-		if (!prompted) {
-			value = password_trim(value);
-		}
-		else if (isatty(STDIN_FILENO)) {
-			value = read_typed_password("--tls-keyfile-password",
-					"Enter TLS-Keyfile Password: ", line,
-					TLS_KEYFILE_PASSWORD_MAX_LEN, true);
-		}
-		else {
-			value = read_piped_password("--tls-keyfile-password", line,
-					TLS_KEYFILE_PASSWORD_MAX_LEN);
-		}
-
-		if (value == NULL) {
-			return 1;
-		}
-
-		if (value[0] == '\0') {
-			pw = strdup("");
-		}
-		// A typed value is literal, and without --tls-enable the key is never
-		// used, so the agent is not asked for its password.
-		else if ((prompted || !args->tls.enable) &&
-				strncmp(value, "secrets:", 8) == 0) {
-			if (!password_len_ok("--tls-keyfile-password", value,
-						TLS_KEYFILE_PASSWORD_MAX_LEN)) {
-				return 1;
-			}
-
-			pw = strdup(value);
-		}
-		else if (!read_password(&args->sa, "--tls-keyfile-password", value,
-					TLS_KEYFILE_PASSWORD_MAX_LEN, true, &pw)) {
-			return 1;
-		}
-
-		cf_free(args->tls.keyfile_pw);
-		args->tls.keyfile_pw = pw;
+	if (login && args->password[0] == '\0') {
+		fprintf(stderr, "--password: password is empty\n");
+		return 1;
 	}
 
-	return validate_args(args);
+	if (args->tls.keyfile && args->tls.keyfile_pw &&
+			!resolve_tls_keyfile_password(args)) {
+		return 1;
+	}
+
+	return 0;
 }
 
 LOCAL_HELPER void
@@ -2367,7 +2485,7 @@ _load_defaults(args_t* args)
 	args->user = 0;
 	args->password[0] = 0;
 	args->use_services_alternate = false;
-	args->max_error_rate = 0;
+	args->max_error_rate = 100;
 	args->tender_interval = 1000;
 	args->error_rate_window = 1;
 	args->max_socket_idle = 55;
@@ -2377,6 +2495,9 @@ _load_defaults(args_t* args)
 	args->start_key = 1;
 	args->keys = 1000000;
 	memset(&args->stage_defs, 0, sizeof(struct stage_defs_s));
+	// not valid until parsed, so _free_args() frees nothing if asbench stops
+	// first
+	memset(&args->stages, 0, sizeof(args->stages));
 	args->workload_stages_file = NULL;
 	obj_spec_parse(&args->obj_spec, "I");
 	args->transaction_worker_threads = 16;
@@ -2455,9 +2576,10 @@ _load_defaults_post(args_t* args)
 			stage->workload_str = strdup("RU");
 		}
 
+		// on success the stages are valid. On failure they are already freed
+		// and invalid, so _free_args() doesn't free them again.
 		res = stages_set_defaults_and_parse(&args->stages, &args->stage_defs,
 				args);
-		args->stages.valid = true;
 		free_stage_defs(&args->stage_defs);
 	}
 
@@ -2468,10 +2590,10 @@ LOCAL_HELPER void
 _free_args(args_t* args)
 {
 	obj_spec_free(&args->obj_spec);
-	if (args->workload_stages_file) {
-		cf_free(args->workload_stages_file);
-		free_workload_config(&args->stages);
-	}
+	cf_free(args->workload_stages_file);
+	// still owned here unless run_benchmark() moved them into its own data,
+	// as --gen-bench doesn't
+	free_workload_config(&args->stages);
 	cf_free(args->hdr_output);
 	cf_free(args->histogram_output);
 	cf_free(args->bin_name);
@@ -2481,5 +2603,11 @@ _free_args(args_t* args)
 	cf_free(args->sa.host);
 	cf_free(args->sa.port);
 	cf_free(args->sa.cafile);
+
+	// left here when asbench exits before connect_to_server() hands them to
+	// the client
+	password_wipe(args->password, sizeof(args->password));
+	password_free(args->tls.keyfile_pw);
+	args->tls.keyfile_pw = NULL;
 }
 

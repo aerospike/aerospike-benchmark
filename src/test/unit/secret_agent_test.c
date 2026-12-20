@@ -457,7 +457,6 @@ START_TEST(cli_tls_keyfile_password_uses_later_sa_options)
 	ck_assert_str_eq(out_buf, "--sa-ca-file: cannot read file " MISSING_CA
 			": No such file or directory\n");
 	cf_free(args.tls.keyfile);
-	cf_free(args.tls.keyfile_pw);
 	_free_args(&args);
 }
 END_TEST
@@ -697,7 +696,6 @@ START_TEST(cli_tls_keyfile_password_not_fetched_without_tls)
 	ck_assert_msg(rv == 0, "set_args returned %d: %s", rv, out_buf);
 	ck_assert_ptr_eq(strstr(out_buf, "secret-agent"), NULL);
 	cf_free(args.tls.keyfile);
-	cf_free(args.tls.keyfile_pw);
 	_free_args(&args);
 }
 END_TEST
@@ -742,7 +740,6 @@ START_TEST(cli_space_separated_password_is_consumed)
 	rv = parse(&args, 5, argv[1]);
 	ck_assert_msg(rv == 0, "set_args returned %d: %s", rv, out_buf);
 	cf_free(args.tls.keyfile);
-	cf_free(args.tls.keyfile_pw);
 	_free_args(&args);
 }
 END_TEST

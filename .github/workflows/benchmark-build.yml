@@ -1,25 +1,35 @@
 name: Build and Test All
 
 on:
+  # Release branches, such as release-2.4.0, take PRs as main does.
   push:
-    branches: [ main, test-ready, "*-bugfix" ]
+    branches: [ main, test-ready, "*-bugfix", "release-*" ]
   pull_request:
-    branches: [ main, test-ready, "*-bugfix" ]
+    branches: [ main, test-ready, "*-bugfix", "release-*" ]
 jobs:
   build:
     runs-on: ubuntu-22.04
+    # the slowest recent run took about 16 minutes; a hung asbench stops here
+    timeout-minutes: 45
     strategy:
       matrix: 
         ev-lib: [libev, libuv, libevent]
     env:
       LIBYAML_VERSION: 0.2.5
       LIBCHECK_VERSION: 0.15.2
+      # the commit of tag ${LIBCHECK_VERSION}; a tag can be moved
+      LIBCHECK_COMMIT: 11970a7e112dfe243a2e68773f014687df2900e8
     steps:
     - name: Harden the runner (Audit all outbound calls)
       uses: step-security/harden-runner@20cf305ff2072d973412fa9b1e3a4f227bda3c76 # v2.14.0
       with:
         egress-policy: audit
 
+    # the newest Python the aerospike client has wheels for
+    - name: Set up Python 3.14
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: "3.14"
     - name: Install event libs
       run: |
         if [ "$RUNNER_OS" == "Linux" ]; then
@@ -32,10 +42,14 @@ jobs:
           echo "$RUNNER_OS not supported"
           exit 1
         fi
+    - name: Download lcov
+      uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      with:
+        repository: linux-test-project/lcov
+        ref: dfeb7505ef372f806ddb280b52a90f41cd8169cd # v1.16
+        path: lcov-1.16
     - name: install lcov
       run: |
-        wget "https://github.com/linux-test-project/lcov/archive/refs/tags/v1.16.zip"
-        unzip v1.16.zip
         cd lcov-1.16
         sudo make install
     - name: Download libcheck
@@ -43,7 +57,7 @@ jobs:
       with:
         repository: libcheck/check
         submodules: recursive
-        ref: ${{ env.LIBCHECK_VERSION }}
+        ref: ${{ env.LIBCHECK_COMMIT }}
         path: check-${{ env.LIBCHECK_VERSION }}
     - name: Cache libcheck
       id: cache-libcheck
@@ -52,7 +66,7 @@ jobs:
         cache-name: libcheck
       with:
         path: check-${{ env.LIBCHECK_VERSION }}
-        key: check-${{ env.LIBCHECK_VERSION }}-v2-${{ runner.os }}
+        key: check-${{ env.LIBCHECK_VERSION }}-${{ env.LIBCHECK_COMMIT }}-v2-${{ runner.os }}
     - name: Build libcheck
       id: build-libcheck
       if: steps.cache-libcheck.outputs.cache-hit != 'true'
@@ -89,6 +103,14 @@ jobs:
       working-directory: main
       env:
         FEATKEY: ${{ secrets.FEAT_KEY_B64 }}
+    # Once, since the unit tests don't depend on the event library. After the
+    # coverage run, so that it doesn't count toward coverage.
+    - name: Unit tests under valgrind
+      if: matrix.ev-lib == 'libuv'
+      run: |
+        sudo apt-get install -y valgrind
+        make unit-valgrind EVENT_LIB=${{ matrix.ev-lib }}
+      working-directory: main
     - name: clear temp directories
       if: ${{ !cancelled() }}
       run: |

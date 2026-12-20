@@ -371,12 +371,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # One publisher per arch (the oldest runner): every leg of an arch now
-        # builds the same file name, so a second uploader would collide. The
-        # unmarked legs still build and test, which is the point of the matrix.
+        # ARM64 only: the C client dropped Intel Macs in 7.6.0, and macOS 14
+        # in 8.0.0. One publisher per arch (the oldest runner): every leg of an
+        # arch builds the same file name, so a second uploader would collide.
+        # The unmarked legs still build and test, which is the point of the
+        # matrix.
         include:
-          - { os: macos-15-intel, openssl-path: /usr/local/opt/openssl@3, ev-path: /usr/local, publish: true }
-          - { os: macos-26-intel, openssl-path: /usr/local/opt/openssl@3, ev-path: /usr/local }
           - { os: macos-15, openssl-path: /opt/homebrew/opt/openssl@3, ev-path: /opt/homebrew, publish: true }
           - { os: macos-26, openssl-path: /opt/homebrew/opt/openssl@3, ev-path: /opt/homebrew }
     runs-on: ${{ matrix.os }}
@@ -384,7 +384,7 @@ jobs:
       # Keep in step with MACOS_MIN_VERSION in pkg/Makefile. Job level, not
       # step level: the c-client submodule is compiled by its own step and must
       # carry the same floor.
-      MACOSX_DEPLOYMENT_TARGET: "14.0"
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@fa2e9d605c4eeb9fcad4c99c224cee0c6c7f3594 # v2.16.0
@@ -403,7 +403,8 @@ jobs:
 
       - name: Install build dependencies (Homebrew)
         run: |
-          brew install libev openssl@3 automake
+          # No automake: nothing in the build uses it.
+          brew install libev openssl@3
 
       - name: Cache asbench binary
         uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
@@ -531,7 +532,7 @@ jobs:
     needs:
       - get-version
       - organize-built-artifacts
-    uses: aerospike/shared-workflows/.github/workflows/reusable_sign-mac-artifacts.yaml@v3.7.0
+    uses: aerospike/shared-workflows/.github/workflows/reusable_sign-mac-artifacts.yaml@bd168dedaa4fc0b17a560541779d815540eded2d # v3.7.0
     permissions:
       contents: read
       id-token: write
@@ -545,7 +546,7 @@ jobs:
       artifact-glob: "*.pkg"
       signing-identity: "Developer ID Application: Aerospike, Inc. (22224RFU67)"
       installer-identity: "Developer ID Installer: Aerospike, Inc. (22224RFU67)"
-      gh-workflows-ref: "v3.7.0"
+      gh-workflows-ref: "bd168dedaa4fc0b17a560541779d815540eded2d" # v3.7.0, the same commit as the workflow
       gh-retention-days: 1
       runs-on: macos-15
     secrets:
@@ -559,11 +560,11 @@ jobs:
     needs:
       - get-version
       - notarize-mac-artifacts
-    uses: aerospike/shared-workflows/.github/workflows/reusable_sign-artifacts.yaml@v3.7.0
+    uses: aerospike/shared-workflows/.github/workflows/reusable_sign-artifacts.yaml@bd168dedaa4fc0b17a560541779d815540eded2d # v3.7.0
     with:
       gh-artifact-name: signed-artifacts-${{ needs.get-version.outputs.VERSION }}
       gh-unsigned-artifacts: unsigned-artifacts-${{ needs.get-version.outputs.VERSION }}
-      gh-workflows-ref: "v3.7.0"
+      gh-workflows-ref: "bd168dedaa4fc0b17a560541779d815540eded2d" # v3.7.0, the same commit as the workflow
     secrets:
       gpg-private-key: ${{ secrets.GPG_SECRET_KEY }}
       gpg-public-key: ${{ secrets.GPG_PUBLIC_KEY }}
@@ -654,9 +655,11 @@ jobs:
       - name: Install bats
         env:
           BATS_VERSION: "1.11.0"
+          BATS_SHA256: "aeff09fdc8b0c88b3087c99de00cf549356d7a2f6a69e3fcec5e0e861d2f9063"
         run: |
           set -euo pipefail
           curl -fsSL --retry 3 "https://github.com/bats-core/bats-core/archive/refs/tags/v${BATS_VERSION}.tar.gz" -o /tmp/bats.tgz
+          echo "${BATS_SHA256}  /tmp/bats.tgz" | sha256sum -c -
           tar -xzf /tmp/bats.tgz -C /tmp
           "/tmp/bats-core-${BATS_VERSION}/install.sh" /usr/local
           bats --version
@@ -664,6 +667,8 @@ jobs:
       - name: Verify installation
         env:
           EXPECTED_VERSION: ${{ needs.get-version.outputs.BUILD_VERSION }}
+          # the OpenSSL checks fail, not skip, if the package isn't detected
+          EXPECTED_PACKAGE: ${{ (startsWith(matrix.distro, 'ubuntu') || startsWith(matrix.distro, 'debian')) && 'deb' || 'rpm' }}
         run: bats .github/bin/test/test_execute.bats
 
   test-install-mac-and-execute:
@@ -672,7 +677,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15-intel, macos-26-intel, macos-15, macos-26]
+        # the oldest and newest supported macOS, ARM64 only
+        os: [macos-15, macos-26]
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -980,7 +986,7 @@ jobs:
     needs:
       - get-version
       - organize-signed-artifacts
-    uses: aerospike/shared-workflows/.github/workflows/reusable_deploy-artifacts.yaml@v3.7.0
+    uses: aerospike/shared-workflows/.github/workflows/reusable_deploy-artifacts.yaml@bd168dedaa4fc0b17a560541779d815540eded2d # v3.7.0
     with:
       jf-project: database
       jf-build-name: "aerospike-asbench"
@@ -992,7 +998,7 @@ jobs:
       dry-run: ${{ inputs.release != true }}
       jf-build-id: ${{ needs.get-version.outputs.VERSION }}
       jf-metadata-build-id: ${{ needs.get-version.outputs.VERSION }}-metadata
-      gh-workflows-ref: "v3.7.0"
+      gh-workflows-ref: "bd168dedaa4fc0b17a560541779d815540eded2d" # v3.7.0, the same commit as the workflow
 
   # Pre-publish gate. reusable_docker-build-deploy pushes from inside its build
   # leg and offers no test hook, so once it runs there is no point at which a
@@ -1189,7 +1195,7 @@ jobs:
       packages: write
       id-token: write
       attestations: write
-    uses: aerospike/shared-workflows/.github/workflows/reusable_docker-build-deploy.yaml@v4.1.0
+    uses: aerospike/shared-workflows/.github/workflows/reusable_docker-build-deploy.yaml@0d843cff870d70ac527048ab0d006c7c301fbb2f # v4.1.0
     with:
       # RELEASE, not BUILD_VERSION: on a release BUILD_VERSION is the raw
       # VERSION file value, rcN included, and app-version feeds the immutable
@@ -1306,7 +1312,7 @@ jobs:
       - upload-artifacts-to-jfrog
       - docker-build
       - docker-test
-    uses: aerospike/shared-workflows/.github/workflows/reusable_create-release-bundle.yaml@v3.7.0
+    uses: aerospike/shared-workflows/.github/workflows/reusable_create-release-bundle.yaml@bd168dedaa4fc0b17a560541779d815540eded2d # v3.7.0
     with:
       jf-project: "database"
       # The package build-info is still published under VERSION by
@@ -1318,7 +1324,7 @@ jobs:
       oidc-provider-name: database-gh-aerospike
       oidc-audience: database-gh-aerospike
       version: ${{ needs.get-version.outputs.VERSION }}
-      gh-workflows-ref: v3.7.0
+      gh-workflows-ref: "bd168dedaa4fc0b17a560541779d815540eded2d" # v3.7.0, the same commit as the workflow
       dry-run: false
 
   # Tag-last: created only after every publish step succeeds. A failure

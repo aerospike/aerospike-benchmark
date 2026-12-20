@@ -21,6 +21,8 @@ Additional external dependencies:
  * libev, libuv, or libevent, if an event library is used
  * If on macOS install via `brew`
 
+On macOS, asbench supports Apple silicon (arm64) on macOS 15 or later, as the C client 8.0.0 does: the client dropped Intel Macs in 7.6.0 and macOS 14 in 8.0.0, and the macOS packages are built for those platforms only.
+
 This project uses git submodules, so you will need to initialize and update submodules before building this project.
 
 	$ git submodule update --init --recursive
@@ -47,6 +49,8 @@ To statically link the benchmark tool to external libraries, pass `<LIB_NAME>_ST
 
 For example, for static linking against OpenSSL, with libssl.a and libcrypto.a in the directory /usr/local/lib, compile with `OPENSSL_STATIC_PATH=/usr/local/lib`.
 
+On Linux, asbench is linked as a position-independent executable (PIE), so these static libraries must be built position independent: configure libuv, libev and libevent with `--with-pic`, and OpenSSL with `-fPIC`. To link static libraries that aren't, add `PIE_LDFLAGS=-no-pie`. The packages are always PIE.
+
 
 ### Running Tests and Coverage
 
@@ -54,6 +58,12 @@ To run the unit tests, call
 
 ```sh
 make test [EVENT_LIB=libev|libuv|libevent]
+```
+
+To run the unit tests under valgrind, which fails on any memory error or definite leak (Linux, with `valgrind` installed), run
+
+```sh
+make unit-valgrind [EVENT_LIB=libev|libuv|libevent]
 ```
 
 To generate coverage data for the unit tests, run
@@ -71,7 +81,13 @@ make report
 
 The integration tests start a two node Aerospike cluster in Docker and need `python3`. Each test session picks a random free port range and its own work directory, waits until both nodes have joined and migrations are done, and removes its containers when it exits. A session that was killed is cleaned up by the next one, so the tests can run next to an Aerospike server already listening on port 3000.
 
-The Secret Agent tests against a secured Enterprise server also need a feature key: `export FEATKEY=$(base64 < features.conf)`. Without it they are skipped, or fail when `CI` is set.
+The Secret Agent tests against a secured Enterprise server, and the TLS tests against Enterprise nodes that accept only TLS 1.3 or only TLS 1.2, also need a feature key: `export FEATKEY=$(base64 < features.conf)`. Without it they are skipped, or fail when `CI` is set.
+
+The FIPS tests build the el9 package from the working tree the way the release builds it, install it in a clean RHEL 9.6 container, which keeps that image's OpenSSL 3.2.2, and run it with that OpenSSL forced into FIPS mode against a TLS server that requires client certificates. The server isn't in FIPS mode, which a test container can't put it in, so the tests cover asbench's side of FIPS mode only. They need the same feature key and are not part of `make test`:
+
+```sh
+make fips
+```
 
 The dictionary generator has its own tests:
 
@@ -138,6 +154,8 @@ The object spec (`-o`, or `object-spec:` in a workload stages file) describes th
 | `@generator` | realistic synthetic value, see below |
 
 Any top-level bin can be named with `<name>=`, for example `first=@first_name`. Names are 1 to 15 characters of letters, digits, `_` or `-`, start with a letter or `_`, and must be unique. Unnamed bins keep the `<bin>`, `<bin>_2`, ... names derived from `-b` (default `testbin`). A repeated named bin such as `tags=3*@word` produces `tags`, `tags_2` and `tags_3`. `--read-bins` and `--write-bins` still select bins by position (1-based), whatever their names.
+
+Lists and maps nest at most 64 levels deep, the most the server accepts from 8.2.0.0.
 
 ## Synthetic data generators
 
@@ -387,6 +405,25 @@ make synth-data-check   # verify the committed tables match the pinned commits
 ```
 
 The upstream license texts are included in [LICENSE.md](LICENSE.md).
+
+## TLS and connections
+
+asbench 2.4.0 is built with the Aerospike C client 8.0.0, which changes some connection behavior:
+
+* **TLS versions.** By default asbench offers TLS 1.2 and TLS 1.3, and uses TLS 1.3 when the server allows it. A `--tls-protocols` list allows TLS 1.3 only if it names `TLSv1.3` or uses `all`, so `--tls-protocols TLSv1.2` alone pins TLS 1.2, and fails against a node that accepts only TLS 1.3. To allow both, use `TLSv1.2,+TLSv1.3`, or leave out `--tls-protocols`.
+* **TLS cipher suites.** A `--tls-cipher-suite` list may mix TLS 1.2 cipher names and TLS 1.3 suite names, such as `TLS_AES_256_GCM_SHA384`. A list with no TLS 1.3 name leaves TLS 1.3 on OpenSSL's default suites, and logs a warning while TLS 1.3 is allowed.
+* **TLS names.** A TLS name must match a SAN `dNSName` or `iPAddress` of the server's certificate (RFC 9525), with a wildcard only as a whole left-most `*.` label. A name that matches only the certificate's CN, an IP address given as text, or another wildcard shape still connects, but logs a deprecation warning, and will fail with a future major release of the client.
+* **New nodes.** A new peer node must connect and log in within one tend interval (`--tender-interval`, 1000 ms by default), and within asbench's 10 s login timeout when a user is set, or `--connect-timeout` when none is. For slow logins, such as LDAP, raise `--tender-interval`. Otherwise the peers never join: connecting fails with `Peers not reachable`, or a node that joins during the run fails with `Failed to connect to peer`.
+* **Zero timeouts.** With every socket and total timeout set to 0, a sync connect to a node without TLS gives up after 2 seconds, and that failure counts toward `--max-error-rate`.
+
+## FIPS mode
+
+On Linux, asbench uses the operating system's OpenSSL. It loads `libssl` and `libcrypto` from the host, and its packages declare them (`openssl-libs` for the rpm, `libssl3` or `libssl3t64` for the deb) instead of installing a copy of their own. On a host in FIPS mode, asbench's TLS goes through the operating system's FIPS 140-3 validated provider, which allows only FIPS-approved protocols and cipher suites. FIPS mode is a Linux feature: the macOS packages build OpenSSL in.
+
+* **Logins.** Log in with PKI (`--auth PKI`, with `--tls-certfile` and `--tls-keyfile`), which runs no cryptography outside OpenSSL. A server in FIPS mode refuses password logins (`--user` and `--password`). LDAP logins (`--auth EXTERNAL`) work, but the C client also computes a bcrypt hash of the password in its own code, outside OpenSSL, and sends it along with the clear password.
+* **Encrypted client keys.** A private key encrypted in the traditional PEM format, with `Proc-Type: 4,ENCRYPTED` in its header, can't be loaded in FIPS mode, because that format derives its key with MD5: asbench reports `unsupported`. Convert it to PKCS#8 first, for example with `openssl pkcs8 -topk8 -v2 aes-256-cbc -in key.pem -out key-pkcs8.pem`. Unencrypted keys and PKCS#8 keys load in FIPS mode.
+* **Record digests.** The C client computes each record's digest, a RIPEMD-160 hash of its set name and key, in its own code. The digest addresses the record in the cluster; it doesn't protect any data.
+* **Docker image.** The `aerospike/aerospike-asbench` image is built on `ubuntu:24.04`, which has no OpenSSL FIPS provider, so it isn't for FIPS mode: its TLS connections fail when OpenSSL is in FIPS mode. On a host in FIPS mode, install the rpm or deb instead.
 
 ## Limitations
 

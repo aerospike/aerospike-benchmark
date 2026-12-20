@@ -27,9 +27,40 @@ def test_help_says_sa_options_are_command_line_only():
 			"astools.conf does not apply." in text)
 
 
+def test_help_states_circuit_breaker_limits():
+	# The C client resets a max_error_rate/error_rate_window ratio outside
+	# 1..100, so 0 doesn't turn the circuit breaker off.
+	text = " ".join(help_text().split())
+	assert("--max-error-rate <number> # Default: 100 " in text)
+	assert("--error-rate-window <number> # Default: 1 " in text)
+	assert("It must be from 1 to 100 times error_rate_window, so the circuit "
+			"breaker allows from 1 to 100 errors per tend iteration. It can't "
+			"be turned off." in text)
+	assert("there is no error limit" not in text)
+
+
 def readme_text():
 	with open(README) as f:
 		return f.read()
+
+
+def test_tls_protocols_list_excludes_tls13_unless_named():
+	# C client 8.0.0 turns TLS 1.3 off unless the list names it or uses all
+	text = " ".join(help_text().split())
+	assert("A list allows TLS 1.3 only if it names TLSv1.3 or uses all, so "
+			"TLSv1.2 alone pins TLS 1.2." in text)
+	readme = " ".join(readme_text().split())
+	assert("`--tls-protocols TLSv1.2` alone pins TLS 1.2" in readme)
+
+
+def test_tender_interval_bounds_peer_logins():
+	# C client 8.0.0 gives a new peer one tend interval to connect and log in
+	text = " ".join(help_text().split())
+	assert("A new peer node must connect and log in within one tend interval"
+			in text)
+	readme = " ".join(readme_text().split())
+	assert("A new peer node must connect and log in within one tend interval"
+			in readme)
 
 
 def readme_generators():
