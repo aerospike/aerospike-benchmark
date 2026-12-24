@@ -66,8 +66,8 @@ endif
 # to the Lua and mod-lua inside libaerospike.a (CLIENT-6326), so the rules for
 # LUA_LIB and C_CLIENT_LIB do.
 #
-# build_package.sh checks asbench's own objects and each library that
-# list-static-libs names.
+# build_package.sh checks asbench's own objects, the C client's, and each
+# library that list-static-libs names.
 FORTIFY_DEFAULT := $(shell echo | $(CC) -O2 -dM -E - 2>/dev/null | grep -c _FORTIFY_SOURCE)
 HARDEN_CFLAGS = -fstack-protector-strong $(if $(filter-out 0,$(FORTIFY_DEFAULT)),,-D_FORTIFY_SOURCE=2)
 # for the libraries whose own builds set no optimization, which
@@ -345,6 +345,7 @@ C_CLIENT_CFLAGS = $(if $(OPENSSL_INCLUDE),-I$(OPENSSL_INCLUDE))
 
 # mod-lua's build compiles Lua with -fno-stack-protector, but only when there's
 # no liblua.a yet. So build it first, with the same flags apart from that one.
+# Lua's makefile sets CC to gcc, so pass it the compiler everything else gets.
 ifeq ($(OS),Darwin)
   LUA_PLATFORM = LUA_USE_MACOSX
 else
@@ -358,7 +359,7 @@ else ifeq ($(ARCH),aarch64)
 endif
 
 $(LUA_LIB):
-	$(MAKE) -C $(DIR_C_CLIENT)/modules/lua \
+	$(MAKE) -C $(DIR_C_CLIENT)/modules/lua CC="$(CC)" \
 		CFLAGS="-Wall -std=c99 -D$(LUA_PLATFORM) -fPIC -fno-common $(LUA_ARCH) -g $(DEP_CFLAGS)" a
 
 # The client gives mod-lua its own EXT_CFLAGS in place of these, so the
