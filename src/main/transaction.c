@@ -1,3 +1,5 @@
+// Copyright 2021 Aerospike
+// SPDX-License-Identifier: Apache-2.0
 
 //==========================================================
 // Includes.
@@ -322,15 +324,18 @@ _random_fp(as_random* random)
 
 /******************************************************************************
  * Latency recording helpers
+ *
+ * The HDR histograms exist with --latency or --hdr-hist (see
+ * initialize_histograms), and the others are set up with --output-file.
  *****************************************************************************/
 
 LOCAL_HELPER void
 _record_read(cdata_t* cdata, uint64_t dt_us)
 {
-	if (cdata->latency) {
+	if (cdata->read_hdr != NULL) {
 		hdr_record_value_atomic(cdata->read_hdr, dt_us);
 	}
-	if (cdata->histogram_output != NULL || cdata->hdr_comp_read_output != NULL) {
+	if (cdata->histogram_output != NULL) {
 		histogram_incr(&cdata->read_histogram, dt_us);
 	}
 	cdata->read_hit_count++;
@@ -339,10 +344,10 @@ _record_read(cdata_t* cdata, uint64_t dt_us)
 LOCAL_HELPER void
 _record_write(cdata_t* cdata, uint64_t dt_us)
 {
-	if (cdata->latency) {
+	if (cdata->write_hdr != NULL) {
 		hdr_record_value_atomic(cdata->write_hdr, dt_us);
 	}
-	if (cdata->histogram_output != NULL || cdata->hdr_comp_write_output != NULL) {
+	if (cdata->histogram_output != NULL) {
 		histogram_incr(&cdata->write_histogram, dt_us);
 	}
 	cdata->write_count++;
@@ -351,10 +356,10 @@ _record_write(cdata_t* cdata, uint64_t dt_us)
 LOCAL_HELPER void
 _record_udf(cdata_t* cdata, uint64_t dt_us)
 {
-	if (cdata->latency) {
+	if (cdata->udf_hdr != NULL) {
 		hdr_record_value_atomic(cdata->udf_hdr, dt_us);
 	}
-	if (cdata->histogram_output != NULL || cdata->hdr_comp_udf_output != NULL) {
+	if (cdata->histogram_output != NULL) {
 		histogram_incr(&cdata->udf_histogram, dt_us);
 	}
 	cdata->udf_count++;

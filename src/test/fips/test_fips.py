@@ -1,3 +1,6 @@
+# Copyright 2026 Aerospike
+# SPDX-License-Identifier: Apache-2.0
+
 import contextlib
 import os
 import shutil
@@ -367,6 +370,16 @@ def test_forced_fips_mode_is_enforced(cluster):
 	rc, out = cluster.run("/packages/fips_probe")
 	assert(rc == 0), out
 	assert("fips=0" in out and "md5=yes" in out), out
+
+
+def test_the_package_installs_in_fips_mode(cluster):
+	"""
+	The fixture installs it without FIPS mode, where rpm can check MD5 file
+	digests. In FIPS mode it can't, and the install stops.
+	"""
+	rc, out = cluster.run("rpm -U --replacepkgs /packages/aerospike-asbench-*.rpm",
+			fips=True)
+	assert(rc == 0), out
 
 
 def test_the_package_keeps_the_hosts_openssl(cluster):

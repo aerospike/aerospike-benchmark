@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright 2026 Aerospike
+# SPDX-License-Identifier: Apache-2.0
+#
 # Split a version into the package version and the package release iteration.
 #
 # A release-candidate tag must not leak into package file names or image tags.

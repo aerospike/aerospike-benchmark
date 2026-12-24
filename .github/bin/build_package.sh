@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright 2025 Aerospike
+# SPDX-License-Identifier: Apache-2.0
+
 set -xeuo pipefail
 
 function assert_dynamic_deps() {
@@ -15,7 +18,8 @@ function assert_dynamic_deps() {
 	needed=$(readelf -d target/asbench | awk '/\(NEEDED\)/ { gsub(/[][]/, "", $NF); print $NF }')
 	echo "asbench DT_NEEDED:" $needed
 	for lib in $needed; do
-		if ! printf '%s\n' $allowed | grep -qxF "$lib"; then
+		# a here-string, not a pipe: see assert_hardening
+		if ! grep -qxF "$lib" <<<"$(printf '%s\n' $allowed)"; then
 			echo "asbench has unexpected dynamic dependency $lib; link it statically or add it to the allowlist and the package depends" >&2
 			fail=1
 		fi
@@ -51,29 +55,45 @@ function assert_system_openssl() {
 	return $fail
 }
 
+# assert_stack_protection <name> <file...>: fails, with the name, unless one of
+# the object files or archives references stack protection
+function assert_stack_protection() {
+	if ! grep -q __stack_chk_fail <<<"$(nm -u "${@:2}")"; then
+		echo "$1 has no stack protection" >&2
+		return 1
+	fi
+}
+
+# assert_fortified <name> <file...>: the same for the checked libc calls that
+# _FORTIFY_SOURCE makes
+function assert_fortified() {
+	if ! grep -qE '__[a-z0-9_]+_chk\b' <<<"$(nm -u "${@:2}")"; then
+		echo "$1 has no fortified libc calls (_FORTIFY_SOURCE)" >&2
+		return 1
+	fi
+}
+
 # Fails unless:
 # - asbench is position independent;
 # - it resolves and write-protects its relocations at startup (full RELRO);
 # - its stack can't be executed;
 # - asbench's own objects have stack protection and fortified libc calls;
-# - each library it links from source references stack protection.
+# - so do the C client's own objects, and each library it links from source.
 # Ubuntu's compiler adds most of these by default. EL's, Amazon Linux's and
 # Debian's don't, so the Makefile and install_deps.sh set them.
 #
-# A library passes when any of its members has stack protection. Inside
-# libaerospike.a, Lua and mod-lua don't have it (see the Makefile's hardening
-# comment), so this check doesn't cover them. Once CLIENT-6326 is fixed, check
-# each compilation unit instead.
+# A library passes when any of its members has both, since the compiler adds
+# them only where they're needed. Each library is built with one set of flags,
+# except libaerospike.a, which also holds the C client's common module, mod-lua
+# and Lua. So the Makefile lists their own archives too, and the client's own
+# objects, which have no archive to themselves, are checked where they're built.
 function assert_hardening() {
 	local bin="target/asbench"
-	local header segments dynamic own lib fail=0
+	local header segments dynamic libs lib fail=0
 
 	header=$(readelf -hW "$bin")
 	segments=$(readelf -lW "$bin")
 	dynamic=$(readelf -dW "$bin")
-	# asbench's own objects: the libraries it links bring their own references
-	# to these symbols, whatever asbench's own flags are
-	own=$(nm -u target/obj/*.o)
 
 	# here-strings, not pipes: under pipefail, grep -q exiting on the first
 	# match can kill the writer with SIGPIPE and fail the check
@@ -89,28 +109,40 @@ function assert_hardening() {
 		echo "asbench's stack is executable" >&2
 		fail=1
 	fi
-	if ! grep -q __stack_chk_fail <<<"$own"; then
-		echo "asbench's own code has no stack protection" >&2
-		fail=1
-	fi
-	if ! grep -qE '__[a-z0-9_]+_chk\b' <<<"$own"; then
-		echo "asbench's own code has no fortified libc calls (_FORTIFY_SOURCE)" >&2
-		fail=1
-	fi
+	# asbench's own objects: the libraries it links bring their own references
+	# to these symbols, whatever asbench's own flags are
+	assert_stack_protection "asbench's own code" target/obj/*.o || fail=1
+	assert_fortified "asbench's own code" target/obj/*.o || fail=1
+	assert_stack_protection "the C client's own code" \
+		modules/c-client/target/*/obj/aerospike/*.o || fail=1
+	assert_fortified "the C client's own code" \
+		modules/c-client/target/*/obj/aerospike/*.o || fail=1
 
-	for lib in modules/c-client/target/*/lib/libaerospike.a \
-		modules/secret-agent-client/target/*/lib/libsecret-agent-client-c.a \
-		modules/jansson/build/lib/libjansson.a target/lib/libyaml.a \
-		target/lib/libcyaml.a "${LIBUV_STATIC_PATH}/libuv.a"; do
-		if ! grep -q __stack_chk_fail <<<"$(nm -u "$lib")"; then
-			echo "$lib has no stack protection" >&2
+	libs=$(make -s --no-print-directory list-static-libs "${LINK_ARGS[@]}")
+	if [ -z "$libs" ]; then
+		echo "the Makefile lists no static libraries to check" >&2
+		fail=1
+	fi
+	while IFS= read -r lib; do
+		if [ -z "$lib" ]; then
+			continue
+		elif [ ! -f "$lib" ]; then
+			echo "$lib is missing, so its hardening can't be checked" >&2
 			fail=1
+			continue
 		fi
-	done
+		assert_stack_protection "$lib" "$lib" || fail=1
+		# at level 2, the Secret Agent client has no call that _FORTIFY_SOURCE checks
+		if [[ "$lib" != */libsecret-agent-client-c.a ]]; then
+			assert_fortified "$lib" "$lib" || fail=1
+		fi
+	done <<<"$libs"
 	return $fail
 }
 
-LIBUV_STATIC_PATH=/usr/local/lib
+# what the package's asbench links: the build and assert_hardening's list of
+# libraries take the same ones
+LINK_ARGS=(EVENT_LIB=libuv LIBUV_STATIC_PATH=/usr/local/lib)
 
 function build_packages() {
 	if [ "${ENV_DISTRO:-}" = "" ]; then
@@ -127,7 +159,7 @@ function build_packages() {
 	make clean
 	# Pass VERSION explicitly so the embedded TOOL_VERSION matches the package
 	# version, even when the git tag hasn't been pushed yet (tag-last pipeline).
-	make EVENT_LIB=libuv LIBUV_STATIC_PATH="${LIBUV_STATIC_PATH}" VERSION="${VERSION}"
+	make "${LINK_ARGS[@]}" VERSION="${VERSION}"
 
 	assert_dynamic_deps
 	assert_system_openssl

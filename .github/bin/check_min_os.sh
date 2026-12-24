@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright 2026 Aerospike
+# SPDX-License-Identifier: Apache-2.0
+#
 # Fail if any Mach-O in a macOS payload declares a minos above our floor; dyld
 # refuses such a binary on that release, with no override. Catches an unpinned
 # compile inheriting the runner's SDK, and prebuilt files vendored off the runner

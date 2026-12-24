@@ -83,7 +83,7 @@ The integration tests start a two node Aerospike cluster in Docker and need `pyt
 
 The Secret Agent tests against a secured Enterprise server, and the TLS tests against Enterprise nodes that accept only TLS 1.3 or only TLS 1.2, also need a feature key: `export FEATKEY=$(base64 < features.conf)`. Without it they are skipped, or fail when `CI` is set.
 
-The FIPS tests build the el9 package from the working tree the way the release builds it, install it in a clean RHEL 9.6 container, which keeps that image's OpenSSL 3.2.2, and run it with that OpenSSL forced into FIPS mode against a TLS server that requires client certificates. The server isn't in FIPS mode, which a test container can't put it in, so the tests cover asbench's side of FIPS mode only. They need the same feature key and are not part of `make test`:
+The FIPS tests build the el9 package from the working tree the way the release builds it, install it in a clean RHEL 9.6 container, which keeps that image's OpenSSL 3.2.2, install it again with that OpenSSL forced into FIPS mode, and run it in FIPS mode against a TLS server that requires client certificates. The server isn't in FIPS mode, which a test container can't put it in, so the tests cover asbench's side of FIPS mode only. They need the same feature key and are not part of `make test`:
 
 ```sh
 make fips

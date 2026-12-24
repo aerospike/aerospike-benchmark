@@ -1,4 +1,6 @@
 #!/usr/bin/env bats
+# Copyright 2026 Aerospike
+# SPDX-License-Identifier: Apache-2.0
 #
 # Tests for the assertions in version_lib.sh -- the gate that decides whether a
 # release ships. These check that it FAILS when it should, which is the half

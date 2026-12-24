@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright 2025 Aerospike
+# SPDX-License-Identifier: Apache-2.0
+
 set -xeuo pipefail
 
 export FPM_VERSION="1.17.0"

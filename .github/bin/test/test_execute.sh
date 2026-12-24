@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright 2026 Aerospike
+# SPDX-License-Identifier: Apache-2.0
+#
 # Same post-install checks as test_execute.bats, for hosts without bats.
 set -euo pipefail
 
