@@ -75,9 +75,12 @@ deb: prep
 		--vendor $(VENDOR) \
 		--package $(TARGET_DIR)/$(NAME)_$(PKG_VERSION)-$(DEB_ITERATION)_$(DEB_ARCH).deb
 
+# fpm's default is MD5 file digests, which rpm can't check on a host in FIPS mode:
+# the install stops with "cpio: Digest mismatch".
 .PHONY: rpm
 rpm: prep
 	fpm --force \
+		--rpm-digest sha256 \
 		--config-files $(CONFIG_DIR) \
 		--input-type dir \
 		--output-type rpm \
