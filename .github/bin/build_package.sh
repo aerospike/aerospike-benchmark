@@ -18,7 +18,8 @@ function assert_dynamic_deps() {
 	needed=$(readelf -d target/asbench | awk '/\(NEEDED\)/ { gsub(/[][]/, "", $NF); print $NF }')
 	echo "asbench DT_NEEDED:" $needed
 	for lib in $needed; do
-		if ! printf '%s\n' $allowed | grep -qxF "$lib"; then
+		# a here-string, not a pipe: see assert_hardening
+		if ! grep -qxF "$lib" <<<"$(printf '%s\n' $allowed)"; then
 			echo "asbench has unexpected dynamic dependency $lib; link it statically or add it to the allowlist and the package depends" >&2
 			fail=1
 		fi

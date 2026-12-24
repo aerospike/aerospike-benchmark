@@ -2,10 +2,10 @@
 # Copyright 2026 Aerospike
 # SPDX-License-Identifier: Apache-2.0
 #
-# Tests for assert_hardening in build_package.sh, on a fixture tree built with
-# gcc and ar: a target/asbench, its own objects in target/obj, and the archives
-# that a stub of the Makefile's list-static-libs names. Needs gcc, ar, nm and
-# readelf, as on the ubuntu runners.
+# Tests for assert_hardening and assert_dynamic_deps in build_package.sh, on a
+# fixture tree built with gcc and ar: a target/asbench, its own objects in
+# target/obj, and the archives that a stub of the Makefile's list-static-libs
+# names. Needs gcc, ar, nm and readelf, as on the ubuntu runners.
 
 setup() {
   SCRIPT="$(cd "$BATS_TEST_DIRNAME/.." && pwd)/build_package.sh"
@@ -116,4 +116,37 @@ run_assert_hardening() {
   run_assert_hardening
   [ "$status" -ne 0 ]
   [[ "$output" == *"asbench isn't a position-independent executable"* ]]
+}
+
+# printf is slowed down so that a grep that stops at the first match always
+# leaves it writing to a closed pipe, which is an error under pipefail
+run_assert_dynamic_deps() {
+  ENV_DISTRO=ubuntu24.04 run bash -c 'source "$1" && set +xeu && set -o pipefail
+    printf() {
+      local format="$1" word
+      shift
+      for word; do
+        builtin printf "$format" "$word" || return
+        sleep 0.02
+      done
+    }
+    assert_dynamic_deps' _ "$SCRIPT"
+}
+
+@test "accepts allowed dynamic dependencies, however slowly the list is written" {
+  build_main
+  run_assert_dynamic_deps
+  echo "$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"DT_NEEDED: libc.so.6"* ]]
+}
+
+@test "fails on a dynamic dependency that isn't allowed" {
+  gcc -shared -fPIC -Wl,-soname,libother.so.1 -o libother.so lib.c
+  gcc -O2 -fPIC -c main.c -o target/obj/main.o
+  gcc -pie -o target/asbench target/obj/main.o ./libother.so
+  run_assert_dynamic_deps
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"unexpected dynamic dependency libother.so.1"* ]]
+  [[ "$output" != *"unexpected dynamic dependency libc.so.6"* ]]
 }
