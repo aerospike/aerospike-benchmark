@@ -1,3 +1,6 @@
+# Copyright 2026 Aerospike
+# SPDX-License-Identifier: Apache-2.0
+
 """
 Enterprise server nodes for the tests that need one: the TLS tests and the
 secured Secret Agent tests in integration/, and the FIPS tests in fips/. They

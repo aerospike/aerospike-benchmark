@@ -1,3 +1,5 @@
+# Copyright 2014 Aerospike
+# SPDX-License-Identifier: Apache-2.0
 
 AS_HOST := 127.0.0.1
 AS_PORT := 3000

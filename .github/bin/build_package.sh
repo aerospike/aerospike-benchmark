@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright 2025 Aerospike
+# SPDX-License-Identifier: Apache-2.0
+
 set -xeuo pipefail
 
 function assert_dynamic_deps() {

@@ -1,4 +1,6 @@
 #!/usr/bin/env bats
+# Copyright 2026 Aerospike
+# SPDX-License-Identifier: Apache-2.0
 #
 # Unit tests for docker/docker-entrypoint.sh, the tools image's help entrypoint
 # (TOOLS-4360). AEROSPIKE_METADATA_DIR points the script at a fixture, so none

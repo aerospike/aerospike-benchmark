@@ -1,4 +1,6 @@
 #!/usr/bin/env bats
+# Copyright 2026 Aerospike
+# SPDX-License-Identifier: Apache-2.0
 #
 # Tests for assert_hardening in build_package.sh, on a fixture tree built with
 # gcc and ar: a target/asbench, its own objects in target/obj, and the archives

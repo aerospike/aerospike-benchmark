@@ -1,3 +1,6 @@
+# Copyright 2025 Aerospike
+# SPDX-License-Identifier: Apache-2.0
+
 # Variables required for this Makefile
 PKG_DIR = $(shell dirname $(realpath $(firstword $(MAKEFILE_LIST))))
 TOP_DIR = $(PKG_DIR)/../target
