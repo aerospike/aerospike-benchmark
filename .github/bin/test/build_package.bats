@@ -1,9 +1,9 @@
 #!/usr/bin/env bats
 #
 # Tests for assert_hardening in build_package.sh, on a fixture tree built with
-# gcc and ar: a target/asbench, its own objects in target/obj, and the six
-# archives assert_hardening reads. Needs gcc, ar, nm and readelf, as on the
-# ubuntu runners.
+# gcc and ar: a target/asbench, its own objects in target/obj, and the archives
+# that a stub of the Makefile's list-static-libs names. Needs gcc, ar, nm and
+# readelf, as on the ubuntu runners.
 
 setup() {
   SCRIPT="$(cd "$BATS_TEST_DIRNAME/.." && pwd)/build_package.sh"
@@ -27,15 +27,13 @@ int main(int argc, char** argv) {
 }
 EOF
 
-  mkdir -p target/obj target/lib modules/c-client/target/x/lib \
-    modules/secret-agent-client/target/x/lib modules/jansson/build/lib libuv
+  mkdir -p target/obj libs
   gcc -g -O2 -fPIC -fstack-protector-strong -D_FORTIFY_SOURCE=2 -c lib.c -o lib.o
-  for a in modules/c-client/target/x/lib/libaerospike.a \
-    modules/secret-agent-client/target/x/lib/libsecret-agent-client-c.a \
-    modules/jansson/build/lib/libjansson.a target/lib/libyaml.a \
-    target/lib/libcyaml.a libuv/libuv.a; do
+  gcc -O2 -fPIC -fno-stack-protector -U_FORTIFY_SOURCE -c lib.c -o bare.o
+  printf 'libs/%s.a\n' libyaml libaerospike liblua libuv > libs.txt
+  while read -r a; do
     ar rcs "$a" lib.o
-  done
+  done < libs.txt
 }
 
 # build_main <cflags...>: asbench's own object, linked as the Makefile links it
@@ -45,15 +43,21 @@ build_main() {
     target/obj/main.o lib.o
 }
 
+# make's arguments go to make.txt, and its output is libs.txt
 run_assert_hardening() {
-  run bash -c 'source "$1" && set +xeu +o pipefail && LIBUV_STATIC_PATH=libuv && assert_hardening' \
-    _ "$SCRIPT"
+  run bash -c 'source "$1" && set +xeu +o pipefail
+    make() { printf "%s\n" "$@" > make.txt; cat libs.txt; }
+    assert_hardening' _ "$SCRIPT"
 }
 
 @test "passes a hardened build" {
   build_main -fstack-protector-strong -D_FORTIFY_SOURCE=2
   run_assert_hardening
   [ "$status" -eq 0 ]
+  # it asks for the libraries of the build that the package gets
+  grep -qx list-static-libs make.txt
+  grep -qx EVENT_LIB=libuv make.txt
+  grep -qx LIBUV_STATIC_PATH=/usr/local/lib make.txt
 }
 
 @test "fails when asbench's own code has no stack protection or fortify" {
@@ -67,12 +71,40 @@ run_assert_hardening() {
 
 @test "fails when a library has no stack protection" {
   build_main -fstack-protector-strong -D_FORTIFY_SOURCE=2
-  gcc -O2 -fPIC -fno-stack-protector -U_FORTIFY_SOURCE -c lib.c -o bare.o
-  rm target/lib/libyaml.a
-  ar rcs target/lib/libyaml.a bare.o
+  rm libs/libyaml.a
+  ar rcs libs/libyaml.a bare.o
   run_assert_hardening
   [ "$status" -ne 0 ]
-  [[ "$output" == *"target/lib/libyaml.a has no stack protection"* ]]
+  [[ "$output" == *"libs/libyaml.a has no stack protection"* ]]
+}
+
+@test "fails when only one part of libaerospike.a has no stack protection" {
+  # libaerospike.a itself passes, on its other members
+  build_main -fstack-protector-strong -D_FORTIFY_SOURCE=2
+  rm libs/liblua.a
+  ar rcs libs/liblua.a bare.o
+  cp bare.o lvm.o
+  ar rcs libs/libaerospike.a lvm.o
+  run_assert_hardening
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"libs/liblua.a has no stack protection"* ]]
+  [[ "$output" != *"libaerospike.a"* ]]
+}
+
+@test "fails when a listed library is missing" {
+  build_main -fstack-protector-strong -D_FORTIFY_SOURCE=2
+  rm libs/libuv.a
+  run_assert_hardening
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"libs/libuv.a is missing"* ]]
+}
+
+@test "fails when the Makefile lists no libraries" {
+  build_main -fstack-protector-strong -D_FORTIFY_SOURCE=2
+  : > libs.txt
+  run_assert_hardening
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"lists no static libraries"* ]]
 }
 
 @test "fails when asbench isn't PIE" {

@@ -60,13 +60,13 @@ function assert_system_openssl() {
 # Ubuntu's compiler adds most of these by default. EL's, Amazon Linux's and
 # Debian's don't, so the Makefile and install_deps.sh set them.
 #
-# A library passes when any of its members has stack protection. Inside
-# libaerospike.a, Lua and mod-lua don't have it (see the Makefile's hardening
-# comment), so this check doesn't cover them. Once CLIENT-6326 is fixed, check
-# each compilation unit instead.
+# A library passes when any of its members has stack protection, since the
+# compiler adds it only to functions that need it. Each library is built with
+# one set of flags, except libaerospike.a, which also holds the C client's
+# common module, mod-lua and Lua. So the Makefile lists their own archives too.
 function assert_hardening() {
 	local bin="target/asbench"
-	local header segments dynamic own lib fail=0
+	local header segments dynamic own libs lib fail=0
 
 	header=$(readelf -hW "$bin")
 	segments=$(readelf -lW "$bin")
@@ -98,19 +98,28 @@ function assert_hardening() {
 		fail=1
 	fi
 
-	for lib in modules/c-client/target/*/lib/libaerospike.a \
-		modules/secret-agent-client/target/*/lib/libsecret-agent-client-c.a \
-		modules/jansson/build/lib/libjansson.a target/lib/libyaml.a \
-		target/lib/libcyaml.a "${LIBUV_STATIC_PATH}/libuv.a"; do
-		if ! grep -q __stack_chk_fail <<<"$(nm -u "$lib")"; then
+	libs=$(make -s --no-print-directory list-static-libs "${LINK_ARGS[@]}")
+	if [ -z "$libs" ]; then
+		echo "the Makefile lists no static libraries to check" >&2
+		fail=1
+	fi
+	while IFS= read -r lib; do
+		if [ -z "$lib" ]; then
+			continue
+		elif [ ! -f "$lib" ]; then
+			echo "$lib is missing, so its stack protection can't be checked" >&2
+			fail=1
+		elif ! grep -q __stack_chk_fail <<<"$(nm -u "$lib")"; then
 			echo "$lib has no stack protection" >&2
 			fail=1
 		fi
-	done
+	done <<<"$libs"
 	return $fail
 }
 
-LIBUV_STATIC_PATH=/usr/local/lib
+# what the package's asbench links: the build and assert_hardening's list of
+# libraries take the same ones
+LINK_ARGS=(EVENT_LIB=libuv LIBUV_STATIC_PATH=/usr/local/lib)
 
 function build_packages() {
 	if [ "${ENV_DISTRO:-}" = "" ]; then
@@ -127,7 +136,7 @@ function build_packages() {
 	make clean
 	# Pass VERSION explicitly so the embedded TOOL_VERSION matches the package
 	# version, even when the git tag hasn't been pushed yet (tag-last pipeline).
-	make EVENT_LIB=libuv LIBUV_STATIC_PATH="${LIBUV_STATIC_PATH}" VERSION="${VERSION}"
+	make "${LINK_ARGS[@]}" VERSION="${VERSION}"
 
 	assert_dynamic_deps
 	assert_system_openssl
