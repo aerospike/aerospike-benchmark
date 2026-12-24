@@ -4,8 +4,9 @@
 #
 # Tests for assert_hardening and assert_dynamic_deps in build_package.sh, on a
 # fixture tree built with gcc and ar: a target/asbench, its own objects in
-# target/obj, and the archives that a stub of the Makefile's list-static-libs
-# names. Needs gcc, ar, nm and readelf, as on the ubuntu runners.
+# target/obj, the C client's objects, and the archives that a stub of the
+# Makefile's list-static-libs names. One case reads the real list. Needs gcc,
+# ar, nm, readelf, make and cmake, as on the ubuntu runners.
 
 setup() {
   SCRIPT="$(cd "$BATS_TEST_DIRNAME/.." && pwd)/build_package.sh"
@@ -29,9 +30,12 @@ int main(int argc, char** argv) {
 }
 EOF
 
-  mkdir -p target/obj libs
+  CLIENT_OBJ=modules/c-client/target/x/obj/aerospike
+  mkdir -p target/obj libs "$CLIENT_OBJ"
   gcc -g -O2 -fPIC -fstack-protector-strong -D_FORTIFY_SOURCE=2 -c lib.c -o lib.o
   gcc -O2 -fPIC -fno-stack-protector -U_FORTIFY_SOURCE -c lib.c -o bare.o
+  gcc -O2 -fPIC -fstack-protector-strong -U_FORTIFY_SOURCE -c lib.c -o unfortified.o
+  cp lib.o "$CLIENT_OBJ/as_key.o"
   printf 'libs/%s.a\n' libyaml libaerospike liblua libuv > libs.txt
   while read -r a; do
     ar rcs "$a" lib.o
@@ -91,6 +95,57 @@ run_assert_hardening() {
   [ "$status" -ne 0 ]
   [[ "$output" == *"libs/liblua.a has no stack protection"* ]]
   [[ "$output" != *"libaerospike.a"* ]]
+}
+
+@test "fails when a library has no fortified calls" {
+  build_main -fstack-protector-strong -D_FORTIFY_SOURCE=2
+  rm libs/liblua.a
+  ar rcs libs/liblua.a unfortified.o
+  run_assert_hardening
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"libs/liblua.a has no fortified libc calls"* ]]
+  [[ "$output" != *"stack protection"* ]]
+}
+
+@test "allows the Secret Agent client to have no fortified calls" {
+  build_main -fstack-protector-strong -D_FORTIFY_SOURCE=2
+  ar rcs libs/libsecret-agent-client-c.a unfortified.o
+  echo libs/libsecret-agent-client-c.a >> libs.txt
+  run_assert_hardening
+  [ "$status" -eq 0 ]
+}
+
+@test "fails when only the C client's own objects aren't hardened" {
+  # libaerospike.a itself passes, on its other members
+  build_main -fstack-protector-strong -D_FORTIFY_SOURCE=2
+  cp bare.o "$CLIENT_OBJ/as_key.o"
+  ar rcs libs/libaerospike.a "$CLIENT_OBJ/as_key.o"
+  run_assert_hardening
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"the C client's own code has no stack protection"* ]]
+  [[ "$output" == *"the C client's own code has no fortified libc calls"* ]]
+  [[ "$output" != *"libaerospike.a"* ]]
+}
+
+@test "fails when the C client's own objects are missing" {
+  build_main -fstack-protector-strong -D_FORTIFY_SOURCE=2
+  rm "$CLIENT_OBJ/as_key.o"
+  run_assert_hardening
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"the C client's own code has no stack protection"* ]]
+}
+
+@test "the Makefile lists each part of libaerospike.a, and libuv" {
+  # libaerospike.a passes on any protected member, so a part that's not in the
+  # list isn't checked
+  local root lib
+  root="$(cd "$BATS_TEST_DIRNAME/../../.." && pwd)"
+  run bash -c 'source "$1" && make -s --no-print-directory -C "$2" \
+    list-static-libs "${LINK_ARGS[@]}"' _ "$SCRIPT" "$root"
+  [ "$status" -eq 0 ]
+  for lib in libaerospike.a libaerospike-common.a libmod_lua.a liblua.a libuv.a; do
+    grep -q "/$lib\$" <<<"$output" || { echo "$lib isn't listed"; false; }
+  done
 }
 
 @test "fails when a listed library is missing" {
