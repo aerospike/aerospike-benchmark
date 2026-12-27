@@ -1,3 +1,6 @@
+# Copyright 2026 Aerospike
+# SPDX-License-Identifier: Apache-2.0
+
 """
 asbench over TLS 1.3 and TLS 1.2 (TOOLS-4724, R19 in the TLS 1.3 product
 specification), against Enterprise nodes that accept only one of the two.

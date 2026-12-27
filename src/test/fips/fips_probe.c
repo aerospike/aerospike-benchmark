@@ -1,3 +1,6 @@
+// Copyright 2026 Aerospike
+// SPDX-License-Identifier: Apache-2.0
+
 /*
  * For the FIPS tests, reports whether the OpenSSL this program loads asks for
  * FIPS by default, whether its FIPS provider is available, and whether it

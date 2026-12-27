@@ -1,4 +1,6 @@
 #!/bin/bash
+# Copyright 2021 Aerospike
+# SPDX-License-Identifier: Apache-2.0
 
 if [ -z "${1}" ]; then
 	echo "Please specify the directory for the Python environment"

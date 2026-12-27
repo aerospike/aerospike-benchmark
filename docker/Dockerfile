@@ -1,4 +1,6 @@
 # syntax=docker/dockerfile:1
+# Copyright 2026 Aerospike
+# SPDX-License-Identifier: Apache-2.0
 #
 # Aerospike asbench - Docker image.
 #

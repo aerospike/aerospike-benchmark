@@ -1,4 +1,6 @@
 #!/usr/bin/env bats
+# Copyright 2026 Aerospike
+# SPDX-License-Identifier: Apache-2.0
 #
 # Table test for pkg_release.sh -- the single computation behind every .deb,
 # .rpm, .tar and .pkg file name and every docker image tag in this repo.

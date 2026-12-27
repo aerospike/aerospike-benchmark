@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright 2026 Aerospike
+# SPDX-License-Identifier: Apache-2.0
+#
 # Shared by test_execute.bats and test_execute.sh: how asbench was installed,
 # which OpenSSL it loads, and what its package declares.
 

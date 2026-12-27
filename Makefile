@@ -1,3 +1,5 @@
+# Copyright 2014 Aerospike
+# SPDX-License-Identifier: Apache-2.0
 
 AS_HOST := 127.0.0.1
 AS_PORT := 3000
@@ -60,13 +62,12 @@ endif
 # _FORTIFY_SOURCE=2 there.
 #
 # The libraries built from modules/ get these flags too, since they parse what
-# the server and the workload file send, with two exceptions inside
-# libaerospike.a. mod-lua's build compiles Lua with -fno-stack-protector. The C
-# client passes mod-lua its own flags instead of these, so mod-lua has stack
-# protection only where the compiler adds it by default, as on Ubuntu.
-# CLIENT-6326 is the fix.
+# the server and the workload file send. The C client's build doesn't pass them
+# to the Lua and mod-lua inside libaerospike.a (CLIENT-6326), so the rules for
+# LUA_LIB and C_CLIENT_LIB do.
 #
-# build_package.sh checks asbench's own objects and the bundled libraries.
+# build_package.sh checks asbench's own objects, the C client's, and each
+# library that list-static-libs names.
 FORTIFY_DEFAULT := $(shell echo | $(CC) -O2 -dM -E - 2>/dev/null | grep -c _FORTIFY_SOURCE)
 HARDEN_CFLAGS = -fstack-protector-strong $(if $(filter-out 0,$(FORTIFY_DEFAULT)),,-D_FORTIFY_SOURCE=2)
 # for the libraries whose own builds set no optimization, which
@@ -87,6 +88,12 @@ DIR_LIBCYAML_BUILD ?= $(ROOT)/modules/libcyaml/$(DIR_LIBCYAML_BUILD_REL)
 
 DIR_C_CLIENT ?= $(ROOT)/modules/c-client
 C_CLIENT_LIB := $(DIR_C_CLIENT)/target/$(PLATFORM)/lib/libaerospike.a
+
+# libaerospike.a holds the objects of these three as well as the client's own
+LUA_LIB := $(DIR_C_CLIENT)/modules/lua/liblua.a
+C_CLIENT_PARTS = $(DIR_C_CLIENT)/modules/common/target/$(PLATFORM)/lib/libaerospike-common.a
+C_CLIENT_PARTS += $(DIR_C_CLIENT)/modules/mod-lua/target/$(PLATFORM)/lib/libmod_lua.a
+C_CLIENT_PARTS += $(LUA_LIB)
 
 DIR_JANSSON ?= $(ROOT)/modules/jansson
 DIR_JANSSON_BUILD := $(DIR_JANSSON)/build
@@ -334,10 +341,31 @@ target/lib/libcyaml.a: $(DIR_LIBCYAML_BUILD)/libcyaml.a | target/lib
 # unversioned openssl. A host with just openssl@3 doesn't have that, so the C
 # client's build fails there. The Makefile passes it the headers of the OpenSSL
 # asbench links instead.
-C_CLIENT_CFLAGS = $(HARDEN_CFLAGS) $(if $(OPENSSL_INCLUDE),-I$(OPENSSL_INCLUDE))
+C_CLIENT_CFLAGS = $(if $(OPENSSL_INCLUDE),-I$(OPENSSL_INCLUDE))
 
-$(C_CLIENT_LIB):
-	$(MAKE) -C $(DIR_C_CLIENT) EXT_CFLAGS="$(C_CLIENT_CFLAGS)"
+# mod-lua's build compiles Lua with -fno-stack-protector, but only when there's
+# no liblua.a yet. So build it first, with the same flags apart from that one.
+# Lua's makefile sets CC to gcc, so pass it the compiler everything else gets.
+ifeq ($(OS),Darwin)
+  LUA_PLATFORM = LUA_USE_MACOSX
+else
+  LUA_PLATFORM = LUA_USE_LINUX
+endif
+
+ifeq ($(ARCH),x86_64)
+  LUA_ARCH = -march=nocona
+else ifeq ($(ARCH),aarch64)
+  LUA_ARCH = -mcpu=neoverse-n1
+endif
+
+$(LUA_LIB):
+	$(MAKE) -C $(DIR_C_CLIENT)/modules/lua CC="$(CC)" \
+		CFLAGS="-Wall -std=c99 -D$(LUA_PLATFORM) -fPIC -fno-common $(LUA_ARCH) -g $(DEP_CFLAGS)" a
+
+# The client gives mod-lua its own EXT_CFLAGS in place of these, so the
+# hardening flags go in CC, which reaches both.
+$(C_CLIENT_LIB): | $(LUA_LIB)
+	$(MAKE) -C $(DIR_C_CLIENT) CC="$(CC) $(HARDEN_CFLAGS)" EXT_CFLAGS="$(C_CLIENT_CFLAGS)"
 
 $(DIR_JANSSON_BUILD):
 	mkdir $@
@@ -354,8 +382,18 @@ $(SECRET_CLIENT_LIB): | $(JANSSON_LIB)
 		INC_PATH="src/include $(DIR_JANSSON_BUILD)/include $(OPENSSL_INCLUDE)" \
 		CFLAGS="-fPIC -g $(DEP_CFLAGS)"
 
-target/asbench: $(MAIN_OBJECT) $(OBJECTS) $(HDR_OBJECTS) target/lib/libcyaml.a target/lib/libyaml.a $(C_CLIENT_LIB) $(SECRET_CLIENT_LIB) $(JANSSON_LIB) | target
-	$(CC) -o $@ $(MAIN_OBJECT) $(OBJECTS) $(HDR_OBJECTS) target/lib/libcyaml.a target/lib/libyaml.a $(C_CLIENT_LIB) $(SECRET_CLIENT_LIB) $(JANSSON_LIB) $(BUILD_LDFLAGS)
+# the libraries built from modules/, in link order
+MODULE_LIBS = target/lib/libcyaml.a target/lib/libyaml.a $(C_CLIENT_LIB) $(SECRET_CLIENT_LIB) $(JANSSON_LIB)
+
+target/asbench: $(MAIN_OBJECT) $(OBJECTS) $(HDR_OBJECTS) $(MODULE_LIBS) | target
+	$(CC) -o $@ $(MAIN_OBJECT) $(OBJECTS) $(HDR_OBJECTS) $(MODULE_LIBS) $(BUILD_LDFLAGS)
+
+# every static library asbench links, one a line, for build_package.sh to
+# check: those built from modules/, the parts of libaerospike.a, and any given
+# with *_STATIC_PATH
+.PHONY: list-static-libs
+list-static-libs:
+	@printf '%s\n' $(MODULE_LIBS) $(C_CLIENT_PARTS) $(filter %.a,$(LDFLAGS))
 
 -include $(wildcard $(MAIN_DEPENDENCIES))
 -include $(wildcard $(DEPENDENCIES))

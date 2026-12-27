@@ -1,3 +1,6 @@
+# Copyright 2026 Aerospike
+# SPDX-License-Identifier: Apache-2.0
+
 """Tests for scripts/gen_synth_data.py."""
 
 import contextlib
